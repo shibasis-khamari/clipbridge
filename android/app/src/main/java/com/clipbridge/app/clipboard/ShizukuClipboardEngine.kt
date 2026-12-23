@@ -23,15 +23,21 @@ class ShizukuClipboardEngine internal constructor(
     private val gateway: ShizukuGateway,
     private val userIdProvider: () -> Int,
     private val serviceWrapper: (IBinder) -> IClipboardUserService,
-    private val callbackDispatcher: (Runnable) -> Unit
+    private val callbackDispatcher: (Runnable) -> Unit,
+    private val onNoticeCallback: (code: String, message: String) -> Unit = { _, _ -> }
 ) : ClipboardCaptureEngine {
 
-    constructor(context: Context, log: DiagnosticLog) : this(
+    constructor(
+        context: Context,
+        log: DiagnosticLog,
+        onNotice: (code: String, message: String) -> Unit = { _, _ -> }
+    ) : this(
         log = log,
         gateway = RealShizukuGateway(context.applicationContext),
         userIdProvider = { Process.myUid() / PER_USER_RANGE },
         serviceWrapper = { binder -> IClipboardUserService.Stub.asInterface(binder) },
-        callbackDispatcher = defaultCallbackExecutor::execute
+        callbackDispatcher = defaultCallbackExecutor::execute,
+        onNoticeCallback = onNotice
     )
 
     private val gate = Any()
@@ -91,7 +97,9 @@ class ShizukuClipboardEngine internal constructor(
                 when (classified.kind) {
                     ClassifyResultKind.IGNORE -> Unit
                     ClassifyResultKind.TOO_LARGE -> {
-                        log.warn("Ignored clipboard text exceeding ${TextClassifier.MAX_BYTES} bytes")
+                        val message = "Ignored clipboard text exceeding ${TextClassifier.MAX_BYTES} bytes"
+                        log.warn(message)
+                        onNoticeCallback(ClipboardUserService.NOTICE_TOO_LARGE, message)
                     }
                     ClassifyResultKind.ACCEPT -> callback(classified.normalizedText)
                 }
@@ -103,6 +111,7 @@ class ShizukuClipboardEngine internal constructor(
             val detail = message.orEmpty()
             callbackDispatcher(Runnable {
                 log.warn("Shizuku clipboard notice [$noticeCode]: $detail")
+                onNoticeCallback(noticeCode, detail)
             })
         }
 

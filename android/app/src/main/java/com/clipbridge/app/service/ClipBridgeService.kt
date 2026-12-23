@@ -1,0 +1,745 @@
+package com.clipbridge.app.service
+
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.ServiceCompat
+import com.clipbridge.app.clipboard.ClipboardUserService
+import com.clipbridge.app.clipboard.ClipboardWriter
+import com.clipbridge.app.clipboard.ClipBridgeIntentActions
+import com.clipbridge.app.clipboard.ShizukuClipboardEngine
+import com.clipbridge.app.core.ConnectionStatus
+import com.clipbridge.app.core.DiagnosticLog
+import com.clipbridge.app.core.EchoSuppressor
+import com.clipbridge.app.core.PairingPayload
+import com.clipbridge.app.core.ProtocolConstants
+import com.clipbridge.app.core.ProtocolViolationException
+import com.clipbridge.app.data.HistoryDatabase
+import com.clipbridge.app.data.HistoryRepository
+import com.clipbridge.app.data.SecurePrefs
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * UI-observable snapshot of [ClipBridgeService] status for Task 9 Compose screens.
+ */
+data class ServiceUiState(
+    val connectionStatus: ConnectionStatus = ConnectionStatus.TailscaleOff,
+    val statusDetail: String = AndroidSyncCoordinator.DETAIL_TAILSCALE_OFF,
+    val shizukuActive: Boolean = false,
+    val shizukuStatus: String = ShizukuClipboardEngine.STATUS_SHIZUKU_STOPPED,
+    val isPaused: Boolean = false,
+    val isPaired: Boolean = false,
+    val tailscaleUp: Boolean = false
+)
+
+/**
+ * Process-local state holder publishing live [ServiceUiState] updates to Compose UI.
+ */
+object ClipBridgeStateHolder {
+    private val _state = MutableStateFlow(ServiceUiState())
+    val state: StateFlow<ServiceUiState> = _state.asStateFlow()
+
+    internal fun update(transform: (ServiceUiState) -> ServiceUiState) {
+        _state.update(transform)
+    }
+
+    internal fun resetForTest() {
+        _state.value = ServiceUiState()
+    }
+}
+
+/**
+ * Persistent Android `specialUse` foreground service coordinating:
+ * - OkHttp WebSocket client over Tailscale (`pingInterval = 25s`) with challenge/HMAC auth
+ * - Automatic reconnect with `1, 2, 5, 10, 30` s backoff and immediate `NetworkCallback` wakeup
+ * - Tailscale `100.64.0.0/10` detection (`TailscaleOff` vs `Laptop unreachable`)
+ * - Shizuku background clipboard capture and `ClipboardWriter` live writes + fallback notification
+ * - Pause/resume, Share/Tile manual send, History pin/delete/clear/re-push, and pairing reload
+ */
+class ClipBridgeService : Service() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val isDestroying = AtomicBoolean(false)
+    private val reconnectSignal = Channel<Unit>(Channel.CONFLATED)
+
+    private lateinit var log: DiagnosticLog
+    private lateinit var securePrefs: SecurePrefs
+    private lateinit var historyDatabase: HistoryDatabase
+    private lateinit var historyRepository: HistoryRepository
+    private lateinit var echoSuppressor: EchoSuppressor
+    private lateinit var notificationHelper: NotificationHelper
+    private lateinit var clipboardWriter: ClipboardWriter
+    private lateinit var shizukuEngine: ShizukuClipboardEngine
+    private lateinit var okHttpClient: OkHttpClient
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallbackRegistered = false
+    private var lastKnownNetwork: Network? = null
+
+    private val coordinatorGate = Any()
+
+    @Volatile
+    private var pairingPayload: PairingPayload? = null
+
+    @Volatile
+    private var coordinator: AndroidSyncCoordinator? = null
+
+    @Volatile
+    private var activeWebSocket: WebSocket? = null
+
+    @Volatile
+    private var activeSessionClosed: CompletableDeferred<Unit>? = null
+
+    @Volatile
+    private var activeInboundChannel: Channel<String>? = null
+
+    private var connectionLoopJob: Job? = null
+    private var pruneLoopJob: Job? = null
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val tailscaleNow = TailscaleDetector.hasTailscaleInterface()
+            val networkChanged = lastKnownNetwork != null && lastKnownNetwork != network
+            lastKnownNetwork = network
+            updateTailscaleState(tailscaleNow)
+
+            val shouldWake = networkChanged || tailscaleNow || coordinator?.isAuthenticated != true
+            if (shouldWake) {
+                log.info("Network available (tailscaleUp=$tailscaleNow); waking reconnect loop")
+                triggerReconnect()
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (lastKnownNetwork == network) {
+                lastKnownNetwork = null
+            }
+            val tailscaleNow = TailscaleDetector.hasTailscaleInterface()
+            updateTailscaleState(tailscaleNow)
+            if (!tailscaleNow) {
+                log.info("Tailscale interface lost; closing active socket immediately")
+                closeActiveWebSocket(NORMAL_CLOSE_CODE, "Tailscale interface lost")
+                triggerReconnect()
+            } else if (coordinator?.isAuthenticated != true) {
+                log.info("Network lost (tailscaleUp=true); waking reconnect loop")
+                triggerReconnect()
+            }
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            val wasTailscaleUp = ClipBridgeStateHolder.state.value.tailscaleUp
+            val tailscaleNow = TailscaleDetector.hasTailscaleInterface()
+            updateTailscaleState(tailscaleNow)
+            if (!tailscaleNow && wasTailscaleUp) {
+                log.info("Tailscale interface dropped; closing active socket immediately")
+                closeActiveWebSocket(NORMAL_CLOSE_CODE, "Tailscale interface dropped")
+                triggerReconnect()
+            } else if (tailscaleNow != wasTailscaleUp || coordinator?.isAuthenticated != true) {
+                log.info("Network capabilities changed (tailscaleUp=$tailscaleNow); waking reconnect loop")
+                triggerReconnect()
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        log = DiagnosticLog(File(filesDir, "clipbridge.log"))
+        securePrefs = SecurePrefs(this)
+        historyDatabase = HistoryDatabase.create(this)
+        historyRepository = HistoryRepository(historyDatabase)
+        echoSuppressor = EchoSuppressor(clockMs = System::currentTimeMillis)
+        notificationHelper = NotificationHelper(this)
+        notificationHelper.createChannels()
+
+        CopyFallbackStore.setBeforeWriteHook { hash -> echoSuppressor.recordRemoteWrite(hash) }
+
+        clipboardWriter = ClipboardWriter(
+            context = this,
+            echoSuppressor = echoSuppressor,
+            log = log,
+            onFallbackCopyNeeded = { text -> notificationHelper.showCopyFallbackNotification(text) }
+        )
+
+        shizukuEngine = ShizukuClipboardEngine(
+            context = this,
+            log = log,
+            onNotice = { code, message ->
+                if (code == ClipboardUserService.NOTICE_TOO_LARGE) {
+                    notificationHelper.showSkippedTooLargeNotification(
+                        message.ifBlank { AndroidSyncCoordinator.NOTICE_TOO_LARGE_TEXT }
+                    )
+                }
+            }
+        )
+
+        okHttpClient = OkHttpClient.Builder()
+            .pingInterval(ProtocolConstants.PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
+            .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(0L, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+
+        val initialTailscale = TailscaleDetector.hasTailscaleInterface()
+        val initialPaused = securePrefs.isPaused
+        val initialPayload = securePrefs.getPairingPayload()
+        pairingPayload = initialPayload
+        val initialStatus = when {
+            initialPaused -> ConnectionStatus.Paused
+            !initialTailscale -> ConnectionStatus.TailscaleOff
+            else -> ConnectionStatus.Reconnecting
+        }
+        val initialDetail = when (initialStatus) {
+            ConnectionStatus.Paused -> AndroidSyncCoordinator.DETAIL_PAUSED
+            ConnectionStatus.TailscaleOff -> AndroidSyncCoordinator.DETAIL_TAILSCALE_OFF
+            else -> AndroidSyncCoordinator.DETAIL_LAPTOP_UNREACHABLE
+        }
+
+        updateUiStateAndNotify {
+            it.copy(
+                connectionStatus = initialStatus,
+                statusDetail = initialDetail,
+                isPaused = initialPaused,
+                isPaired = initialPayload != null,
+                tailscaleUp = initialTailscale
+            )
+        }
+
+        // Must enter foreground immediately (within 5 s) on service creation.
+        ensureForeground()
+
+        rebuildCoordinator(initialPayload, initialPaused)
+        registerNetworkCallback()
+
+        shizukuEngine.start(
+            onTextCaptured = { text ->
+                serviceScope.launch {
+                    coordinator?.handleLocalClipboardText(text, forcePushFromHistory = false)
+                }
+            },
+            onStatusChanged = { active, message ->
+                updateUiStateAndNotify {
+                    it.copy(shizukuActive = active, shizukuStatus = message)
+                }
+            }
+        )
+
+        pruneLoopJob = serviceScope.launch {
+            while (isActive && !isDestroying.get()) {
+                try {
+                    val pruned = historyRepository.pruneRetention(System.currentTimeMillis())
+                    if (pruned > 0) {
+                        log.info("Pruned $pruned expired/excess history item(s)")
+                    }
+                } catch (ex: Exception) {
+                    log.warn("Retention pruning failed: ${ex.message ?: ex.javaClass.simpleName}")
+                }
+                delay(PRUNE_INTERVAL_MS)
+            }
+        }
+
+        connectionLoopJob = serviceScope.launch {
+            runConnectionLoop()
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Always satisfy foreground contract even for quick actions (ACTION_SEND_MANUAL, ACTION_PAUSE_TOGGLE).
+        ensureForeground()
+
+        when (intent?.action) {
+            null, ACTION_START -> triggerReconnect()
+
+            ACTION_PAUSE_TOGGLE -> {
+                serviceScope.launch {
+                    val nextPaused = !securePrefs.isPaused
+                    securePrefs.isPaused = nextPaused
+                    val activeCoordinator = synchronized(coordinatorGate) { coordinator }
+                    if (activeCoordinator != null) {
+                        activeCoordinator.setPaused(nextPaused)
+                        updateUiStateAndNotify { it.copy(isPaused = nextPaused) }
+                    } else {
+                        val tailscaleUp = TailscaleDetector.hasTailscaleInterface()
+                        val status = when {
+                            nextPaused -> ConnectionStatus.Paused
+                            !tailscaleUp -> ConnectionStatus.TailscaleOff
+                            else -> ConnectionStatus.Reconnecting
+                        }
+                        val detail = when (status) {
+                            ConnectionStatus.Paused -> AndroidSyncCoordinator.DETAIL_PAUSED
+                            ConnectionStatus.TailscaleOff -> AndroidSyncCoordinator.DETAIL_TAILSCALE_OFF
+                            else -> AndroidSyncCoordinator.DETAIL_LAPTOP_UNREACHABLE
+                        }
+                        updateUiStateAndNotify {
+                            it.copy(
+                                isPaused = nextPaused,
+                                connectionStatus = status,
+                                statusDetail = detail,
+                                tailscaleUp = tailscaleUp
+                            )
+                        }
+                    }
+                }
+            }
+
+            ACTION_SEND_MANUAL -> {
+                val text = intent.getStringExtra(EXTRA_TEXT)
+                if (!text.isNullOrEmpty()) {
+                    serviceScope.launch {
+                        coordinator?.handleLocalClipboardText(text, forcePushFromHistory = false)
+                    }
+                }
+            }
+
+            ACTION_PUSH_HISTORY_ITEM -> {
+                val text = intent.getStringExtra(EXTRA_TEXT)
+                if (!text.isNullOrEmpty()) {
+                    serviceScope.launch {
+                        val classified = com.clipbridge.app.core.TextClassifier.classify(text)
+                        if (classified.kind == com.clipbridge.app.core.ClassifyResultKind.ACCEPT) {
+                            clipboardWriter.writeLiveText(classified.normalizedText, classified.contentHash)
+                        }
+                        coordinator?.handleLocalClipboardText(text, forcePushFromHistory = true)
+                    }
+                }
+            }
+
+            ACTION_PIN -> {
+                val id = intent.getStringExtra(EXTRA_ITEM_ID)
+                val pinned = intent.getBooleanExtra(EXTRA_IS_PINNED, false)
+                if (!id.isNullOrBlank()) {
+                    serviceScope.launch {
+                        val activeCoordinator = synchronized(coordinatorGate) { coordinator }
+                        if (activeCoordinator != null) {
+                            activeCoordinator.pinItem(id, pinned)
+                        } else {
+                            historyRepository.setPinned(id, pinned, System.currentTimeMillis())
+                        }
+                    }
+                }
+            }
+
+            ACTION_DELETE -> {
+                val id = intent.getStringExtra(EXTRA_ITEM_ID)
+                if (!id.isNullOrBlank()) {
+                    serviceScope.launch {
+                        val activeCoordinator = synchronized(coordinatorGate) { coordinator }
+                        if (activeCoordinator != null) {
+                            activeCoordinator.deleteItem(id)
+                        } else {
+                            historyRepository.deleteItem(id, System.currentTimeMillis())
+                        }
+                    }
+                }
+            }
+
+            ACTION_CLEAR_UNPINNED -> {
+                serviceScope.launch {
+                    val activeCoordinator = synchronized(coordinatorGate) { coordinator }
+                    if (activeCoordinator != null) {
+                        activeCoordinator.clearUnpinned()
+                    } else {
+                        historyRepository.applyClearUnpinned(
+                            System.currentTimeMillis(),
+                            securePrefs.getOrCreatePhoneDeviceId()
+                        )
+                    }
+                }
+            }
+
+            ACTION_RECONNECT_NOW -> {
+                serviceScope.launch {
+                    closeActiveWebSocket(NORMAL_CLOSE_CODE, "Manual reconnect")
+                    triggerReconnect()
+                }
+            }
+
+            ACTION_RELOAD_PAIRING -> {
+                serviceScope.launch {
+                    closeActiveWebSocket(NORMAL_CLOSE_CODE, "Pairing reloaded")
+                    val reloaded = securePrefs.getPairingPayload()
+                    pairingPayload = reloaded
+                    val paused = securePrefs.isPaused
+                    rebuildCoordinator(reloaded, paused)
+                    val tailscaleUp = TailscaleDetector.hasTailscaleInterface()
+                    updateUiStateAndNotify {
+                        it.copy(
+                            isPaired = reloaded != null,
+                            isPaused = paused,
+                            tailscaleUp = tailscaleUp
+                        )
+                    }
+                    triggerReconnect()
+                }
+            }
+        }
+
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        isDestroying.set(true)
+        connectionLoopJob?.cancel()
+        pruneLoopJob?.cancel()
+        closeActiveWebSocket(NORMAL_CLOSE_CODE, "Service destroyed")
+        unregisterNetworkCallback()
+        try {
+            shizukuEngine.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            clipboardWriter.unregister()
+        } catch (_: Exception) {
+        }
+        CopyFallbackStore.setBeforeWriteHook(null)
+        serviceScope.cancel()
+        try {
+            okHttpClient.dispatcher.executorService.shutdown()
+            okHttpClient.connectionPool.evictAll()
+        } catch (_: Exception) {
+        }
+        try {
+            historyDatabase.close()
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    private fun ensureForeground() {
+        val notification = notificationHelper.buildStatusNotification(ClipBridgeStateHolder.state.value)
+        ServiceCompat.startForeground(
+            this,
+            NotificationHelper.NOTIFICATION_ID_STATUS,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        )
+    }
+
+    private fun rebuildCoordinator(payload: PairingPayload?, paused: Boolean) {
+        val created = if (payload == null) {
+            null
+        } else {
+            val phoneDeviceId = securePrefs.getOrCreatePhoneDeviceId()
+            val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" }
+            AndroidSyncCoordinator(
+                localDeviceId = phoneDeviceId,
+                deviceName = deviceName,
+                expectedPeerDeviceId = payload.laptopDeviceId,
+                pairingSecretBase64 = payload.pairingSecret,
+                historyRepository = historyRepository,
+                echoSuppressor = echoSuppressor,
+                clockMs = System::currentTimeMillis,
+                log = log,
+                onRemoteClipboardApply = { normalizedText, hash ->
+                    clipboardWriter.writeLiveText(normalizedText, hash)
+                },
+                onTooLargeSkipped = { message ->
+                    notificationHelper.showSkippedTooLargeNotification(message)
+                },
+                onStatusChanged = { status, detail ->
+                    updateUiStateAndNotify {
+                        it.copy(
+                            connectionStatus = status,
+                            statusDetail = detail,
+                            isPaused = status == ConnectionStatus.Paused || securePrefs.isPaused
+                        )
+                    }
+                },
+                initialPaused = paused
+            )
+        }
+        synchronized(coordinatorGate) {
+            coordinator = created
+        }
+    }
+
+    private suspend fun runConnectionLoop() {
+        var backoffIndex = 0
+        while (!isDestroying.get()) {
+            // Drain any stale wakeup signal before inspecting state.
+            reconnectSignal.tryReceive()
+
+            val payload = pairingPayload
+            val activeCoordinator = synchronized(coordinatorGate) { coordinator }
+            if (payload == null || activeCoordinator == null) {
+                val tailscaleUp = TailscaleDetector.hasTailscaleInterface()
+                updateTailscaleState(tailscaleUp)
+                activeCoordinator?.setConnectionStatus(
+                    if (tailscaleUp) ConnectionStatus.Reconnecting else ConnectionStatus.TailscaleOff,
+                    if (tailscaleUp) AndroidSyncCoordinator.DETAIL_LAPTOP_UNREACHABLE else AndroidSyncCoordinator.DETAIL_TAILSCALE_OFF
+                )
+                waitForWakeupOrDelay(ProtocolConstants.RECONNECT_BACKOFF_MS.last())
+                backoffIndex = 0
+                continue
+            }
+
+            val tailscaleUp = TailscaleDetector.hasTailscaleInterface()
+            updateTailscaleState(tailscaleUp)
+            if (!tailscaleUp) {
+                activeCoordinator.setConnectionStatus(
+                    ConnectionStatus.TailscaleOff,
+                    AndroidSyncCoordinator.DETAIL_TAILSCALE_OFF
+                )
+                backoffIndex = 0
+                waitForWakeupOrDelay(ProtocolConstants.RECONNECT_BACKOFF_MS.first())
+                continue
+            }
+
+            activeCoordinator.setConnectionStatus(
+                ConnectionStatus.Reconnecting,
+                AndroidSyncCoordinator.DETAIL_LAPTOP_UNREACHABLE
+            )
+
+            val sessionCompletedQuickly = connectOnceAndAwaitClose(payload, activeCoordinator)
+            if (isDestroying.get()) {
+                break
+            }
+
+            val wasAuthenticated = sessionCompletedQuickly
+            val delayMs = if (wasAuthenticated) {
+                backoffIndex = 0
+                ProtocolConstants.RECONNECT_BACKOFF_MS.first()
+            } else {
+                val idx = minOf(backoffIndex, ProtocolConstants.RECONNECT_BACKOFF_MS.lastIndex)
+                backoffIndex = minOf(backoffIndex + 1, ProtocolConstants.RECONNECT_BACKOFF_MS.lastIndex)
+                ProtocolConstants.RECONNECT_BACKOFF_MS[idx]
+            }
+
+            val interrupted = waitForWakeupOrDelay(delayMs)
+            if (interrupted) {
+                backoffIndex = 0
+            }
+        }
+    }
+
+    /**
+     * Opens a single WebSocket session, processes inbound frames sequentially on `serviceScope`,
+     * and suspends until the socket closes or fails. Returns `true` if the session authenticated.
+     */
+    private suspend fun connectOnceAndAwaitClose(
+        payload: PairingPayload,
+        activeCoordinator: AndroidSyncCoordinator
+    ): Boolean {
+        val url = "ws://${payload.host}:${payload.port}/ws"
+        val request = try {
+            Request.Builder().url(url).build()
+        } catch (ex: Exception) {
+            log.warn("Invalid WebSocket URL '$url': ${ex.message ?: ex.javaClass.simpleName}")
+            return false
+        }
+
+        val closed = CompletableDeferred<Unit>()
+        val inboundQueue = Channel<String>(capacity = Channel.UNLIMITED)
+        val authenticatedThisSession = AtomicBoolean(false)
+        // Hold the socket in an AtomicReference initialized before newWebSocket() so onOpen()
+        // never observes an uninitialized sender even on instantaneous connects.
+        val socketRef = AtomicReference<WebSocket?>(null)
+        val sender: (String) -> Boolean = { json -> socketRef.get()?.send(json) ?: false }
+
+        val processorJob = serviceScope.launch {
+            for (rawFrame in inboundQueue) {
+                if (isDestroying.get()) {
+                    break
+                }
+                try {
+                    activeCoordinator.handleIncomingMessage(rawFrame, sender)
+                    if (activeCoordinator.isAuthenticated) {
+                        authenticatedThisSession.set(true)
+                    }
+                } catch (ex: ProtocolViolationException) {
+                    log.warn("Protocol violation (${ex.closeCode}): ${ex.message}")
+                    try {
+                        socketRef.get()?.close(ex.closeCode, ex.message?.take(120) ?: "Protocol violation")
+                    } catch (_: Exception) {
+                    }
+                    break
+                } catch (ex: Exception) {
+                    log.error("Error processing inbound sync frame: ${ex.message ?: ex.javaClass.simpleName}")
+                    try {
+                        socketRef.get()?.close(NORMAL_CLOSE_CODE, "Processing error")
+                    } catch (_: Exception) {
+                    }
+                    break
+                }
+            }
+        }
+
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                socketRef.compareAndSet(null, webSocket)
+                log.info("WebSocket connected to $url")
+                activeCoordinator.onSessionOpened(sender)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (inboundQueue.trySend(text).isFailure) {
+                    log.warn("Dropped inbound frame because queue is closed")
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                log.info("WebSocket closed ($code): $reason")
+                finishSession()
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                log.warn("WebSocket failure: ${t.message ?: t.javaClass.simpleName}")
+                finishSession()
+            }
+
+            private fun finishSession() {
+                inboundQueue.close()
+                val tailscaleUp = TailscaleDetector.hasTailscaleInterface()
+                updateTailscaleState(tailscaleUp)
+                activeCoordinator.onSessionClosed(
+                    sender = sender,
+                    fallbackStatus = if (tailscaleUp) ConnectionStatus.Reconnecting else ConnectionStatus.TailscaleOff,
+                    detail = if (tailscaleUp) {
+                        AndroidSyncCoordinator.DETAIL_LAPTOP_UNREACHABLE
+                    } else {
+                        AndroidSyncCoordinator.DETAIL_TAILSCALE_OFF
+                    }
+                )
+                closed.complete(Unit)
+            }
+        }
+
+        val socket = okHttpClient.newWebSocket(request, listener)
+        socketRef.set(socket)
+        activeWebSocket = socket
+        activeSessionClosed = closed
+        activeInboundChannel = inboundQueue
+
+        try {
+            closed.await()
+        } finally {
+            inboundQueue.close()
+            processorJob.cancel()
+            if (activeWebSocket === socket) {
+                activeWebSocket = null
+                activeSessionClosed = null
+                activeInboundChannel = null
+            }
+        }
+
+        return authenticatedThisSession.get()
+    }
+
+    private suspend fun waitForWakeupOrDelay(delayMs: Long): Boolean =
+        withTimeoutOrNull(delayMs) {
+            reconnectSignal.receive()
+            true
+        } ?: false
+
+    private fun triggerReconnect() {
+        reconnectSignal.trySend(Unit)
+    }
+
+    private fun closeActiveWebSocket(code: Int, reason: String) {
+        val socket = activeWebSocket
+        activeInboundChannel?.close()
+        if (socket != null) {
+            try {
+                socket.close(code, reason)
+            } catch (_: Exception) {
+            }
+        }
+        activeSessionClosed?.complete(Unit)
+    }
+
+    private fun registerNetworkCallback() {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        connectivityManager = manager
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            // Remove default NOT_VPN capability so Tailscale and Proton VPN transitions fire callbacks.
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        try {
+            manager.registerNetworkCallback(request, networkCallback)
+            networkCallbackRegistered = true
+        } catch (ex: Exception) {
+            log.warn("Failed to register NetworkCallback: ${ex.message ?: ex.javaClass.simpleName}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered) {
+            return
+        }
+        networkCallbackRegistered = false
+        try {
+            connectivityManager?.unregisterNetworkCallback(networkCallback)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun updateTailscaleState(tailscaleUp: Boolean) {
+        val changed = ClipBridgeStateHolder.state.value.tailscaleUp != tailscaleUp
+        if (changed) {
+            updateUiStateAndNotify { it.copy(tailscaleUp = tailscaleUp) }
+        }
+    }
+
+    private fun updateUiStateAndNotify(transform: (ServiceUiState) -> ServiceUiState) {
+        ClipBridgeStateHolder.update(transform)
+        if (!isDestroying.get()) {
+            notificationHelper.updateStatusNotification(ClipBridgeStateHolder.state.value)
+        }
+    }
+
+    companion object {
+        const val ACTION_START = "com.clipbridge.app.action.START"
+        const val ACTION_PAUSE_TOGGLE = "com.clipbridge.app.action.PAUSE_TOGGLE"
+        const val ACTION_SEND_MANUAL = ClipBridgeIntentActions.ACTION_SEND_MANUAL
+        const val ACTION_PUSH_HISTORY_ITEM = "com.clipbridge.app.action.PUSH_HISTORY_ITEM"
+        const val ACTION_PIN = "com.clipbridge.app.action.PIN"
+        const val ACTION_DELETE = "com.clipbridge.app.action.DELETE"
+        const val ACTION_CLEAR_UNPINNED = "com.clipbridge.app.action.CLEAR_UNPINNED"
+        const val ACTION_RECONNECT_NOW = "com.clipbridge.app.action.RECONNECT_NOW"
+        const val ACTION_RELOAD_PAIRING = "com.clipbridge.app.action.RELOAD_PAIRING"
+
+        const val EXTRA_TEXT = ClipBridgeIntentActions.EXTRA_TEXT
+        const val EXTRA_ITEM_ID = "com.clipbridge.app.extra.ITEM_ID"
+        const val EXTRA_IS_PINNED = "com.clipbridge.app.extra.IS_PINNED"
+
+        private const val NORMAL_CLOSE_CODE = 1000
+        private const val CONNECT_TIMEOUT_SECONDS = 10L
+        private const val PRUNE_INTERVAL_MS = 24L * 60L * 60L * 1_000L
+    }
+}
