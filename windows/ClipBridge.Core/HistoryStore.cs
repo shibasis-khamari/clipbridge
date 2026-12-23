@@ -403,7 +403,7 @@ public sealed class HistoryStore : IDisposable
     }
 
     /// <summary>
-    /// Returns non-deleted items for <paramref name="originDeviceId"/> with <c>seq &gt; afterSeq</c> ordered by <c>seq ASC</c>.
+    /// Returns all items (including tombstones) for <paramref name="originDeviceId"/> with <c>seq &gt; afterSeq</c> ordered by <c>seq ASC</c>.
     /// </summary>
     public IReadOnlyList<ClipItem> GetMissedItemsSince(string originDeviceId, long afterSeq)
     {
@@ -418,7 +418,6 @@ public sealed class HistoryStore : IDisposable
                 FROM items
                 WHERE origin_device_id = $origin
                   AND seq > $afterSeq
-                  AND is_deleted = 0
                 ORDER BY seq ASC;
                 """;
             cmd.Parameters.AddWithValue("$origin", originDeviceId);
@@ -520,21 +519,24 @@ public sealed class HistoryStore : IDisposable
         {
             var pruned = 0;
 
-            // Compute age cutoff safely without signed overflow when nowMs is small.
-            var maxSafeDays = (nowMs - long.MinValue) / MillisPerDay;
-            if (maxAgeDays <= maxSafeDays)
+            // Compute age cutoff safely without signed overflow.
+            if (maxAgeDays <= long.MaxValue / MillisPerDay)
             {
-                var cutoffMs = nowMs - (maxAgeDays * MillisPerDay);
-                using var ageCmd = conn.CreateCommand();
-                ageCmd.Transaction = tx;
-                ageCmd.CommandText = """
-                    DELETE FROM items
-                    WHERE is_deleted = 0
-                      AND is_pinned = 0
-                      AND created_at_ms < $cutoffMs;
-                    """;
-                ageCmd.Parameters.AddWithValue("$cutoffMs", cutoffMs);
-                pruned += ageCmd.ExecuteNonQuery();
+                var ageMs = maxAgeDays * MillisPerDay;
+                if (nowMs >= long.MinValue + ageMs)
+                {
+                    var cutoffMs = nowMs - ageMs;
+                    using var ageCmd = conn.CreateCommand();
+                    ageCmd.Transaction = tx;
+                    ageCmd.CommandText = """
+                        DELETE FROM items
+                        WHERE is_deleted = 0
+                          AND is_pinned = 0
+                          AND created_at_ms < $cutoffMs;
+                        """;
+                    ageCmd.Parameters.AddWithValue("$cutoffMs", cutoffMs);
+                    pruned += ageCmd.ExecuteNonQuery();
+                }
             }
 
             using var countCmd = conn.CreateCommand();

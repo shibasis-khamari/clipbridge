@@ -260,6 +260,40 @@ public sealed class HistoryStoreTests : IDisposable
     }
 
     [Fact]
+    public void PruneRetention_AgePruningWorksIndependentlyOfCountLimit()
+    {
+        var dbPath = CreateDbPath();
+        using var store = new HistoryStore(dbPath);
+        store.Initialize();
+
+        const long dayMs = 86_400_000L;
+        long nowMs = 200 * dayMs;
+
+        // 1 expired pinned item (120 days old): must be preserved.
+        Assert.True(store.UpsertItem(MakeItem("pin-old", "laptop-1", 1, text: "pinned old", createdAtMs: nowMs - (120 * dayMs), isPinned: true)).Inserted);
+
+        // 2 expired non-pinned items (91 and 95 days old): must be pruned even though total count << maxNonPinned.
+        Assert.True(store.UpsertItem(MakeItem("exp-1", "laptop-1", 2, text: "expired-1", createdAtMs: nowMs - (91 * dayMs))).Inserted);
+        Assert.True(store.UpsertItem(MakeItem("exp-2", "laptop-1", 3, text: "expired-2", createdAtMs: nowMs - (95 * dayMs))).Inserted);
+
+        // 3 recent non-pinned items (within 90 days): must be kept.
+        Assert.True(store.UpsertItem(MakeItem("rec-1", "laptop-1", 4, text: "recent-1", createdAtMs: nowMs - (89 * dayMs))).Inserted);
+        Assert.True(store.UpsertItem(MakeItem("rec-2", "laptop-1", 5, text: "recent-2", createdAtMs: nowMs - (10 * dayMs))).Inserted);
+        Assert.True(store.UpsertItem(MakeItem("rec-3", "laptop-1", 6, text: "recent-3", createdAtMs: nowMs)).Inserted);
+
+        var pruned = store.PruneRetention(nowMs, maxNonPinned: 1000, maxAgeDays: 90);
+        Assert.Equal(2, pruned);
+
+        var remaining = store.Search(string.Empty, HistoryFilter.All, limit: 100);
+        Assert.Equal(4, remaining.Count);
+        Assert.Contains(remaining, x => x.Id == "pin-old");
+        Assert.Contains(remaining, x => x.Id == "rec-1");
+        Assert.Contains(remaining, x => x.Id == "rec-2");
+        Assert.Contains(remaining, x => x.Id == "rec-3");
+        Assert.DoesNotContain(remaining, x => x.Id is "exp-1" or "exp-2");
+    }
+
+    [Fact]
     public void Search_AppliesFiltersAndCaseInsensitiveLiteralSubstringMatching()
     {
         var dbPath = CreateDbPath();
@@ -326,10 +360,14 @@ public sealed class HistoryStoreTests : IDisposable
         Assert.False(store.DeleteItem("missing", deletedAtMs: 6500));
         Assert.False(store.SetPinned("l2", true, updatedAtMs: 7000));
 
-        // Missed items by seq exclude deleted l2 and other origins.
+        // Missed items by seq include tombstones (l2) as well as live items (l3), ordered by seq ASC, excluding other origins.
         var missed = store.GetMissedItemsSince("laptop-1", afterSeq: 1);
-        Assert.Single(missed);
-        Assert.Equal("l3", missed[0].Id);
+        Assert.Equal(2, missed.Count);
+        Assert.Equal("l2", missed[0].Id);
+        Assert.True(missed[0].IsDeleted);
+        Assert.Equal(6000, missed[0].DeletedAtMs);
+        Assert.Equal("l3", missed[1].Id);
+        Assert.False(missed[1].IsDeleted);
 
         // Modified items since updated_at_ms > 2500 include l3 (created), l1 (pinned), and l2 (tombstoned).
         var modified = store.GetModifiedItemsSince("laptop-1", afterUpdatedMs: 2500);
