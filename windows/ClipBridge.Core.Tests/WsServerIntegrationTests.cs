@@ -332,4 +332,73 @@ public sealed class WsServerIntegrationTests : IDisposable
         var response = await http.GetAsync($"http://127.0.0.1:{port}/other", cts.Token);
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
+
+    [Fact]
+    public async Task HandshakeTimeout_SendsCloseCode4001()
+    {
+        var store = new HistoryStore(Path.Combine(_tempDir, $"ws-timeout-{Guid.NewGuid():N}.db"));
+        store.Initialize();
+        using var storeScope = store;
+
+        var suppressor = new EchoSuppressor(() => _nowMs, suppressWindowMs: 2000);
+        var log = new DiagnosticLog(Path.Combine(_tempDir, $"ws-timeout-{Guid.NewGuid():N}.log"));
+        var engine = new SyncEngine(LaptopId, _secretBase64, store, suppressor, () => _nowMs, log);
+        await using var server = new ClipBridgeWsServer(
+            engine,
+            log,
+            allowLoopbackForTesting: true,
+            handshakeTimeout: TimeSpan.FromMilliseconds(200));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await server.StartAsync(IPAddress.Loopback, 0, cts.Token);
+        var port = server.BoundPort!.Value;
+
+        using var silentClient = new ClientWebSocket();
+        await silentClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws"), cts.Token);
+        _ = await ReceiveTextAsync(silentClient, cts.Token); // challenge
+
+        var closeCode = await WaitForCloseCodeAsync(silentClient, cts.Token);
+        Assert.Equal((WebSocketCloseStatus)4001, closeCode);
+    }
+
+    [Fact]
+    public async Task ConcurrentSendDuringSupersedeAndDispose_ThrowsNoUncaughtException_AndCleansUp()
+    {
+        var (server, _, store) = CreateServerHarness();
+        using var storeScope = store;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        await server.StartAsync(IPAddress.Loopback, 0, cts.Token);
+        var port = server.BoundPort!.Value;
+
+        using var first = new ClientWebSocket();
+        await AuthenticateClientAsync(first, port, cts.Token);
+
+        // Spam concurrent sends while a second client supersedes the first and while disposing.
+        var sendTasks = Enumerable.Range(0, 40)
+            .Select(i => Task.Run(async () =>
+            {
+                try
+                {
+                    await server.SendJsonAsync(
+                        $$"""{"v":1,"type":"ack","id":"spam-{{i}}","origin_device_id":"laptop","seq":{{i}}}""",
+                        cts.Token);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or WebSocketException or ObjectDisposedException)
+                {
+                }
+            }, cts.Token))
+            .ToArray();
+
+        using var second = new ClientWebSocket();
+        await AuthenticateClientAsync(second, port, cts.Token);
+
+        var firstClose = await WaitForCloseCodeAsync(first, cts.Token);
+        Assert.Equal((WebSocketCloseStatus)4005, firstClose);
+
+        // Trigger network subscription too, then dispose concurrently with remaining sends.
+        await server.RebindOnNetworkChangeAsync(cts.Token);
+        await server.DisposeAsync();
+        await Task.WhenAll(sendTasks);
+    }
 }

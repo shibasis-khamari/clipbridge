@@ -633,4 +633,196 @@ public sealed class SyncEngineTests : IDisposable
         Assert.True(File.Exists(logPath));
         Assert.Contains("four", File.ReadAllText(logPath));
     }
+
+    [Fact]
+    public async Task LiveClipPush_ReplayOfDedupedPush_AcksWithoutReapplyingClipboard()
+    {
+        var (engine, store, _, _) = CreateHarness();
+        using var _ = store;
+
+        var applied = new List<string>();
+        var historyChanged = 0;
+        engine.RemoteClipboardApplyRequested += (text, _) => applied.Add(text);
+        engine.HistoryChanged += () => historyChanged++;
+
+        var replies = new List<string>();
+        Task CaptureSend(string msg)
+        {
+            replies.Add(msg);
+            return Task.CompletedTask;
+        }
+
+        var push1 = BuildClipPushJson("p-1", PhoneId, 1, "text", true, "same text", _nowMs);
+        var push2 = BuildClipPushJson("p-2", PhoneId, 2, "text", true, "same text", _nowMs + 1000);
+
+        await engine.HandleIncomingMessage(push1, CaptureSend);
+        await engine.HandleIncomingMessage(push2, CaptureSend);
+        Assert.Equal(2, applied.Count);
+        Assert.Equal(2, historyChanged);
+
+        // Replaying p-2 (which top-item deduped into p-1) must ack without re-applying clipboard.
+        replies.Clear();
+        await engine.HandleIncomingMessage(push2, CaptureSend);
+
+        Assert.Equal(2, applied.Count);
+        Assert.Equal(2, historyChanged);
+        Assert.Single(replies);
+        using var ackDoc = Parse(replies[0]);
+        Assert.Equal("ack", ackDoc.RootElement.GetProperty("type").GetString());
+        Assert.Equal("p-2", ackDoc.RootElement.GetProperty("id").GetString());
+        Assert.Equal(2, ackDoc.RootElement.GetProperty("seq").GetInt64());
+        Assert.Single(store.Search(string.Empty, HistoryFilter.All));
+    }
+
+    [Fact]
+    public void BuildCatchUpMessages_HeavilyEscapedHistoryBatch_SplitsBelowMaxFrameBytes()
+    {
+        var (engine, store, _, _) = CreateHarness();
+        using var _ = store;
+
+        // Each item is ~220 KB raw quotes, which expands to ~440 KB once JSON-escaped.
+        // Putting 2 or 3 together would exceed 768 KiB (and 3 exceeds 1 MiB).
+        for (var i = 1; i <= 3; i++)
+        {
+            var payload = new string('"', 220_000) + i;
+            var seq = store.AllocateNextSeq(LaptopId);
+            store.UpsertItem(new ClipItem(
+                $"esc-{i}",
+                LaptopId,
+                seq,
+                ContentType.Text,
+                payload,
+                TextClassifier.ComputeHash(payload),
+                _nowMs + i,
+                IsPinned: false,
+                IsDeleted: false,
+                DeletedAtMs: null,
+                UpdatedAtMs: _nowMs + i));
+        }
+
+        var catchUp = engine.BuildCatchUpMessages(PhoneId, peerLastAckedSeq: 0, peerClearedBeforeMs: 0);
+        Assert.Equal(3, catchUp.Count);
+        foreach (var msg in catchUp)
+        {
+            Assert.True(Encoding.UTF8.GetByteCount(msg) < ClipBridgeWsServer.MaxFrameBytes);
+            using var doc = Parse(msg);
+            Assert.Equal("history_batch", doc.RootElement.GetProperty("type").GetString());
+            Assert.Equal(1, doc.RootElement.GetProperty("items").GetArrayLength());
+        }
+    }
+
+    [Fact]
+    public async Task ReconnectWithNoNewMetadataChanges_DoesNotReEmitOldPinOrDelete_AndNewMutationStillSyncs()
+    {
+        var (engine, store, _, _) = CreateHarness();
+        using var _ = store;
+
+        engine.HandleLocalClipboardText("item-a");
+        _nowMs += 100;
+        engine.HandleLocalClipboardText("item-b");
+
+        var items = store.Search(string.Empty, HistoryFilter.All);
+        var itemA = items.Single(i => i.Text == "item-a");
+        var itemB = items.Single(i => i.Text == "item-b");
+
+        _nowMs += 100;
+        await engine.PinItemAsync(itemA.Id, true);
+        _nowMs += 100;
+        await engine.DeleteItemAsync(itemB.Id);
+
+        // First reconnect delivers item_pin and item_delete.
+        var firstSent = new List<string>();
+        await engine.ActivateAuthenticatedPeerAsync(
+            new HelloInfo(PhoneId, PeerLastAckedSeq: 2, PeerClearedBeforeMs: 0),
+            msg => { firstSent.Add(msg); return Task.CompletedTask; });
+
+        Assert.Contains(firstSent, m => Parse(m).RootElement.GetProperty("type").GetString() == "item_pin");
+        Assert.Contains(firstSent, m => Parse(m).RootElement.GetProperty("type").GetString() == "item_delete");
+
+        // Second reconnect with no new metadata changes must not re-emit old pin/delete.
+        var secondSent = new List<string>();
+        await engine.ActivateAuthenticatedPeerAsync(
+            new HelloInfo(PhoneId, PeerLastAckedSeq: 2, PeerClearedBeforeMs: 0),
+            msg => { secondSent.Add(msg); return Task.CompletedTask; });
+
+        Assert.DoesNotContain(secondSent, m => Parse(m).RootElement.GetProperty("type").GetString() == "item_pin");
+        Assert.DoesNotContain(secondSent, m => Parse(m).RootElement.GetProperty("type").GetString() == "item_delete");
+
+        // A later offline mutation IS emitted on the next reconnect.
+        engine.DeactivatePeer(msg => Task.CompletedTask, ConnectionStatus.Reconnecting, "Disconnected");
+        engine.SetActiveSender(null);
+        _nowMs += 100;
+        await engine.PinItemAsync(itemA.Id, false);
+
+        var thirdSent = new List<string>();
+        await engine.ActivateAuthenticatedPeerAsync(
+            new HelloInfo(PhoneId, PeerLastAckedSeq: 2, PeerClearedBeforeMs: 0),
+            msg => { thirdSent.Add(msg); return Task.CompletedTask; });
+
+        var newPin = thirdSent
+            .Select(m => Parse(m).RootElement.Clone())
+            .Single(e => e.GetProperty("type").GetString() == "item_pin");
+        Assert.False(newPin.GetProperty("is_pinned").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Mutations_WhenSenderThrows_PersistLocallyWithoutThrowing()
+    {
+        var (engine, store, _, log) = CreateHarness();
+        using var _ = store;
+
+        engine.HandleLocalClipboardText("keep");
+        _nowMs += 100;
+        engine.HandleLocalClipboardText("remove-me");
+
+        var items = store.Search(string.Empty, HistoryFilter.All);
+        var keep = items.Single(i => i.Text == "keep");
+        var remove = items.Single(i => i.Text == "remove-me");
+
+        engine.SetActiveSender(_ => Task.FromException(new InvalidOperationException("socket dropped")));
+
+        _nowMs += 100;
+        await engine.PinItemAsync(keep.Id, true);
+        _nowMs += 100;
+        await engine.DeleteItemAsync(remove.Id);
+        _nowMs += 100;
+        await engine.ClearUnpinnedAsync();
+
+        var remaining = store.Search(string.Empty, HistoryFilter.All);
+        Assert.Single(remaining);
+        Assert.Equal(keep.Id, remaining[0].Id);
+        Assert.True(remaining[0].IsPinned);
+        Assert.Contains(log.GetRecentLines(), l => l.Contains("WARN", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ActivateAuthenticatedPeerAsync_StaleSessionEpoch_DoesNotOverwriteActiveSender()
+    {
+        var (engine, store, _, _) = CreateHarness();
+        using var _ = store;
+
+        var epoch1 = engine.AdvanceSessionEpoch();
+        var epoch2 = engine.AdvanceSessionEpoch();
+
+        var sent1 = new List<string>();
+        var sent2 = new List<string>();
+
+        await engine.ActivateAuthenticatedPeerAsync(
+            new HelloInfo(PhoneId, 0, 0),
+            msg => { sent2.Add(msg); return Task.CompletedTask; },
+            epoch2);
+
+        // Stale epoch 1 must be ignored completely.
+        await engine.ActivateAuthenticatedPeerAsync(
+            new HelloInfo(PhoneId, 0, 0),
+            msg => { sent1.Add(msg); return Task.CompletedTask; },
+            epoch1);
+
+        Assert.NotEmpty(sent2);
+        Assert.Empty(sent1);
+
+        engine.HandleLocalClipboardText("goes to epoch 2");
+        Assert.Contains(sent2, m => m.Contains("goes to epoch 2", StringComparison.Ordinal));
+        Assert.Empty(sent1);
+    }
 }

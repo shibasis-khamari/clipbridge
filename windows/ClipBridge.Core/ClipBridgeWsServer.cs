@@ -37,9 +37,10 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
     private readonly Lock _sessionGate = new();
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly ConcurrentDictionary<long, Task> _clientTasks = new();
+    private readonly TimeSpan _handshakeTimeout;
 
     private TcpListener? _listener;
-    private CancellationTokenSource? _listenerCts;
+    private CancellationTokenSource? _acceptCts;
     private Task? _acceptTask;
     private PeerSession? _activeSession;
     private long _nextClientId;
@@ -55,20 +56,27 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
     /// <param name="log">Optional diagnostic logger.</param>
     /// <param name="allowLoopbackForTesting">Permits binding to <c>127.0.0.1</c>/<c>::1</c> in automated tests only; wildcard/LAN binds remain forbidden.</param>
     /// <param name="defaultPort">Default port used by <see cref="RebindOnNetworkChangeAsync"/> before <see cref="StartAsync"/> sets one.</param>
+    /// <param name="handshakeTimeout">Optional override for the authentication handshake timeout (defaults to 10 seconds).</param>
     public ClipBridgeWsServer(
         SyncEngine syncEngine,
         DiagnosticLog? log = null,
         bool allowLoopbackForTesting = false,
-        int defaultPort = DefaultPort)
+        int defaultPort = DefaultPort,
+        TimeSpan? handshakeTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(syncEngine);
         ArgumentOutOfRangeException.ThrowIfLessThan(defaultPort, 0);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(defaultPort, 65535);
+        if (handshakeTimeout.HasValue && handshakeTimeout.Value <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(handshakeTimeout), "Handshake timeout must be positive.");
+        }
 
         _syncEngine = syncEngine;
         _log = log;
         _allowLoopbackForTesting = allowLoopbackForTesting;
         _configuredPort = defaultPort;
+        _handshakeTimeout = handshakeTimeout ?? HandshakeTimeout;
     }
 
     /// <summary>The currently bound endpoint, or <c>null</c> when stopped.</summary>
@@ -110,7 +118,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             }
 
             var cts = new CancellationTokenSource();
-            _listenerCts = cts;
+            _acceptCts = cts;
             _syncEngine.SetConnectionStatus(ConnectionStatus.Reconnecting, "Waiting for phone connection");
             _log?.Info($"WebSocket server listening on ws://{localEndpoint}/ws");
 
@@ -144,24 +152,21 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
     /// current Tailscale IPv4 address, rebinding if it appears or changes and stopping if Tailscale goes off.
     /// Never falls back to <c>0.0.0.0</c>.
     /// </summary>
-    public async Task RebindOnNetworkChangeAsync(CancellationToken ct = default)
-    {
-        lock (_sessionGate)
-        {
-            if (!_networkSubscribed && !_disposed)
-            {
-                NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
-                _networkSubscribed = true;
-            }
-        }
-
-        await RebindCoreAsync(ct).ConfigureAwait(false);
-    }
+    public Task RebindOnNetworkChangeAsync(CancellationToken ct = default) =>
+        RebindCoreAsync(subscribeToNetworkChanges: true, ct);
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
         try
         {
             if (_disposed)
@@ -170,13 +175,10 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             }
 
             _disposed = true;
-            lock (_sessionGate)
+            if (_networkSubscribed)
             {
-                if (_networkSubscribed)
-                {
-                    NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
-                    _networkSubscribed = false;
-                }
+                NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+                _networkSubscribed = false;
             }
 
             await StopListenerCoreAsync().ConfigureAwait(false);
@@ -185,8 +187,6 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         {
             _lifecycleGate.Release();
         }
-
-        _lifecycleGate.Dispose();
     }
 
     private void ValidateBindAddress(IPAddress bindAddress)
@@ -222,7 +222,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         {
             try
             {
-                await RebindCoreAsync(CancellationToken.None).ConfigureAwait(false);
+                await RebindCoreAsync(subscribeToNetworkChanges: false, CancellationToken.None).ConfigureAwait(false);
             }
             catch (ObjectDisposedException)
             {
@@ -234,7 +234,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         });
     }
 
-    private async Task RebindCoreAsync(CancellationToken ct)
+    private async Task RebindCoreAsync(bool subscribeToNetworkChanges, CancellationToken ct)
     {
         await _lifecycleGate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -242,6 +242,12 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             if (_disposed)
             {
                 return;
+            }
+
+            if (subscribeToNetworkChanges && !_networkSubscribed)
+            {
+                NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                _networkSubscribed = true;
             }
 
             var detected = TailscaleDetector.DetectTailscaleIpv4();
@@ -273,7 +279,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             _boundAddress = tailscaleIp;
             BoundEndPoint = localEndpoint;
             var cts = new CancellationTokenSource();
-            _listenerCts = cts;
+            _acceptCts = cts;
             _syncEngine.SetConnectionStatus(ConnectionStatus.Reconnecting, "Waiting for phone connection");
             _log?.Info($"Rebound WebSocket server to ws://{localEndpoint}/ws");
             _acceptTask = Task.Run(() => RunAcceptLoopAsync(listener, cts.Token));
@@ -286,8 +292,8 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
 
     private async Task StopListenerCoreAsync()
     {
-        var cts = _listenerCts;
-        _listenerCts = null;
+        var cts = _acceptCts;
+        _acceptCts = null;
 
         var listener = _listener;
         _listener = null;
@@ -309,10 +315,12 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         {
             active = _activeSession;
             _activeSession = null;
+            _syncEngine.AdvanceSessionEpoch();
         }
 
         if (active is not null)
         {
+            _syncEngine.DeactivatePeer(active.SendJsonAsync, ConnectionStatus.Reconnecting, "Waiting for phone connection");
             await CloseAndDisposeSessionAsync(active, (int)WebSocketCloseStatus.NormalClosure, "Server stopping.").ConfigureAwait(false);
         }
 
@@ -379,7 +387,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             using var _ = client;
             using var stream = client.GetStream();
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
-            handshakeCts.CancelAfter(HandshakeTimeout);
+            handshakeCts.CancelAfter(_handshakeTimeout);
 
             var acceptValue = await PerformHttpUpgradeAsync(stream, handshakeCts.Token).ConfigureAwait(false);
             if (acceptValue is null)
@@ -398,20 +406,38 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             await webSocket.SendAsync(challengeBytes, WebSocketMessageType.Text, endOfMessage: true, handshakeCts.Token)
                 .ConfigureAwait(false);
 
+            // Race ReceiveAsync against Task.Delay without cancelling ReceiveAsync itself so ManagedWebSocket
+            // stays Open and can emit the RFC 6455 close code 4001 frame on timeout.
             string? helloJson;
-            try
+            using (var delayCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt))
             {
-                helloJson = await ReceiveMessageAsync(webSocket, handshakeCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!serverCt.IsCancellationRequested)
-            {
-                await TryCloseSocketAsync(webSocket, 4001, "Authentication handshake timed out.").ConfigureAwait(false);
-                return;
-            }
-            catch (ProtocolViolationException ex)
-            {
-                await TryCloseSocketAsync(webSocket, ex.CloseCode, ex.Message).ConfigureAwait(false);
-                return;
+                var receiveTask = ReceiveMessageAsync(webSocket, CancellationToken.None);
+                var delayTask = Task.Delay(_handshakeTimeout, delayCts.Token);
+                var completed = await Task.WhenAny(receiveTask, delayTask).ConfigureAwait(false);
+
+                if (completed != receiveTask)
+                {
+                    var closeCode = serverCt.IsCancellationRequested
+                        ? (int)WebSocketCloseStatus.NormalClosure
+                        : 4001;
+                    var reason = serverCt.IsCancellationRequested
+                        ? "Server stopping."
+                        : "Authentication handshake timed out.";
+                    await TryCloseSocketAsync(webSocket, closeCode, reason).ConfigureAwait(false);
+                    ObserveBackgroundTask(receiveTask);
+                    return;
+                }
+
+                await delayCts.CancelAsync().ConfigureAwait(false);
+                try
+                {
+                    helloJson = await receiveTask.ConfigureAwait(false);
+                }
+                catch (ProtocolViolationException ex)
+                {
+                    await TryCloseSocketAsync(webSocket, ex.CloseCode, ex.Message).ConfigureAwait(false);
+                    return;
+                }
             }
 
             if (helloJson is null)
@@ -431,21 +457,38 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
                 return;
             }
 
-            session = new PeerSession(webSocket, serverCt, _log);
+            session = new PeerSession(webSocket, _log);
             // Own lifecycle now via PeerSession; prevent fallback dispose below from closing early.
             webSocket = null;
 
             PeerSession? previous;
+            long sessionEpoch;
             lock (_sessionGate)
             {
-                previous = _activeSession;
-                _activeSession = session;
+                if (_disposed || serverCt.IsCancellationRequested)
+                {
+                    sessionEpoch = -1;
+                    previous = null;
+                }
+                else
+                {
+                    previous = _activeSession;
+                    _activeSession = session;
+                    sessionEpoch = _syncEngine.AdvanceSessionEpoch();
+                }
             }
 
-            // Activate new session before closing previous so status stays Connected without flicker.
+            if (sessionEpoch < 0)
+            {
+                await CloseAndDisposeSessionAsync(session, (int)WebSocketCloseStatus.NormalClosure, "Server stopping.").ConfigureAwait(false);
+                return;
+            }
+
+            // Activate new session with monotonic epoch before closing previous so status stays Connected without flicker
+            // and stale superseded/stopped sessions can never clobber SyncEngine._activeSender.
             try
             {
-                await _syncEngine.ActivateAuthenticatedPeerAsync(hello, session.SendJsonAsync).ConfigureAwait(false);
+                await _syncEngine.ActivateAuthenticatedPeerAsync(hello, session.SendJsonAsync, sessionEpoch).ConfigureAwait(false);
             }
             finally
             {
@@ -705,9 +748,16 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         }
     }
 
+    private static void ObserveBackgroundTask(Task task) =>
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
     private static async Task CloseAndDisposeSessionAsync(PeerSession session, int closeCode, string reason)
     {
-        await TryCloseSocketAsync(session.Socket, closeCode, reason).ConfigureAwait(false);
+        await session.CloseOutputSerializedAsync(closeCode, reason).ConfigureAwait(false);
         await session.DisposeAsync().ConfigureAwait(false);
     }
 
@@ -723,7 +773,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         {
             await ws.CloseOutputAsync((WebSocketCloseStatus)closeCode, reason, timeoutCts.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException)
+        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException or InvalidOperationException)
         {
         }
     }
@@ -737,15 +787,22 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
                 SingleWriter = false
             });
 
+        private readonly SemaphoreSlim _socketWriteGate = new(1, 1);
+        private readonly Lock _disposeGate = new();
         private readonly DiagnosticLog? _log;
         private readonly Task _writerTask;
-        private int _disposed;
 
-        public PeerSession(WebSocket socket, CancellationToken serverCt, DiagnosticLog? log)
+        private Task? _closeTask;
+        private Task? _disposeTask;
+        private Exception? _terminalError;
+        private int _closeRequested;
+        private bool _disposed;
+
+        public PeerSession(WebSocket socket, DiagnosticLog? log)
         {
             Socket = socket;
             _log = log;
-            Cts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            Cts = new CancellationTokenSource();
             _writerTask = Task.Run(RunWriterLoopAsync);
         }
 
@@ -757,7 +814,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
 
         public Task SendJsonAsync(string json, CancellationToken ct)
         {
-            if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
+            if (Volatile.Read(ref _closeRequested) != 0 || ct.IsCancellationRequested)
             {
                 return ct.IsCancellationRequested ? Task.FromCanceled(ct) : Task.CompletedTask;
             }
@@ -765,7 +822,8 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!_outbound.Writer.TryWrite((json, tcs)))
             {
-                return Task.CompletedTask;
+                var err = Volatile.Read(ref _terminalError);
+                return err is not null ? Task.FromException(err) : Task.CompletedTask;
             }
 
             if (ct.CanBeCanceled)
@@ -782,14 +840,75 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             return tcs.Task;
         }
 
-        public async ValueTask DisposeAsync()
+        public Task CloseOutputSerializedAsync(int closeCode, string reason)
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            Task task;
+            lock (_disposeGate)
             {
-                return;
+                if (_disposed)
+                {
+                    return Task.CompletedTask;
+                }
+
+                Volatile.Write(ref _closeRequested, 1);
+                _outbound.Writer.TryComplete();
+                task = _closeTask ??= CloseOutputCoreAsync(closeCode, reason);
+            }
+
+            return task;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Task task;
+            lock (_disposeGate)
+            {
+                Volatile.Write(ref _closeRequested, 1);
+                _disposed = true;
+                task = _disposeTask ??= DisposeCoreAsync();
+            }
+
+            return new ValueTask(task);
+        }
+
+        private async Task CloseOutputCoreAsync(int closeCode, string reason)
+        {
+            using var timeoutCts = new CancellationTokenSource(CloseTimeout);
+            var acquired = false;
+            try
+            {
+                await _socketWriteGate.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                acquired = true;
+                await TryCloseSocketAsync(Socket, closeCode, reason).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+            {
+                // A SendAsync is stalled past CloseTimeout; DisposeCoreAsync will cancel Cts to abort it.
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    _socketWriteGate.Release();
+                }
+            }
+        }
+
+        private async Task DisposeCoreAsync()
+        {
+            Task? closeTask;
+            lock (_disposeGate)
+            {
+                closeTask = _closeTask;
             }
 
             _outbound.Writer.TryComplete();
+
+            if (closeTask is not null)
+            {
+                await closeTask.ConfigureAwait(false);
+            }
+
             await Cts.CancelAsync().ConfigureAwait(false);
 
             try
@@ -800,17 +919,31 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             {
             }
 
-            while (_outbound.Reader.TryRead(out var pending))
-            {
-                pending.Done.TrySetCanceled();
-            }
+            DrainPendingOutbound(Volatile.Read(ref _terminalError));
 
             Socket.Dispose();
             Cts.Dispose();
+            _socketWriteGate.Dispose();
+        }
+
+        private void DrainPendingOutbound(Exception? error)
+        {
+            while (_outbound.Reader.TryRead(out var pending))
+            {
+                if (error is not null)
+                {
+                    pending.Done.TrySetException(error);
+                }
+                else
+                {
+                    pending.Done.TrySetCanceled();
+                }
+            }
         }
 
         private async Task RunWriterLoopAsync()
         {
+            Exception? failure = null;
             try
             {
                 await foreach (var (json, done) in _outbound.Reader.ReadAllAsync(Cts.Token).ConfigureAwait(false))
@@ -820,29 +953,68 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
                         continue;
                     }
 
-                    if (Socket.State != WebSocketState.Open)
+                    if (Volatile.Read(ref _closeRequested) != 0 || Socket.State != WebSocketState.Open)
                     {
                         done.TrySetResult();
                         continue;
                     }
 
+                    var acquired = false;
                     try
                     {
+                        await _socketWriteGate.WaitAsync(Cts.Token).ConfigureAwait(false);
+                        acquired = true;
+
+                        if (Volatile.Read(ref _closeRequested) != 0 || Socket.State != WebSocketState.Open)
+                        {
+                            done.TrySetResult();
+                            continue;
+                        }
+
                         var bytes = Encoding.UTF8.GetBytes(json);
                         await Socket.SendAsync(bytes, WebSocketMessageType.Text, endOfMessage: true, Cts.Token)
                             .ConfigureAwait(false);
                         done.TrySetResult();
                     }
+                    catch (OperationCanceledException) when (Cts.IsCancellationRequested)
+                    {
+                        done.TrySetCanceled();
+                        break;
+                    }
                     catch (Exception ex)
                     {
+                        failure = ex;
+                        Volatile.Write(ref _terminalError, ex);
                         done.TrySetException(ex);
                         _log?.Warn($"WebSocket write failed: {ex.Message}");
                         break;
+                    }
+                    finally
+                    {
+                        if (acquired)
+                        {
+                            _socketWriteGate.Release();
+                        }
                     }
                 }
             }
             catch (OperationCanceledException)
             {
+            }
+            finally
+            {
+                _outbound.Writer.TryComplete();
+                DrainPendingOutbound(failure);
+                if (failure is not null)
+                {
+                    try
+                    {
+                        Cts.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
             }
         }
     }
