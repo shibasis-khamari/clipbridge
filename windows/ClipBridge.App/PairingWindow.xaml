@@ -141,7 +141,8 @@
                                Margin="15,2,0,0" />
                 </StackPanel>
 
-                <Button Grid.Column="1"
+                <Button x:Name="RefreshButton"
+                        Grid.Column="1"
                         Content="Refresh"
                         Style="{StaticResource SecondaryBtnStyle}"
                         Padding="10,5"

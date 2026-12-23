@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+﻿using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Threading;
@@ -13,6 +14,10 @@ namespace ClipBridge.App;
 public partial class App : Application
 {
     private const string SingleInstanceMutexName = "ClipBridge.SingleInstance";
+    private const long SensitiveSuppressDurationMs = 10_000;
+
+    private readonly SemaphoreSlim _regenerateGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, long> _suppressedSensitiveHashes = new(StringComparer.Ordinal);
 
     private Mutex? _singleInstanceMutex;
     private DiagnosticLog? _log;
@@ -33,7 +38,7 @@ public partial class App : Application
 
     private ConnectionStatus _currentStatus = ConnectionStatus.TailscaleOff;
     private string _currentDetail = "Tailscale off";
-    private bool _isShuttingDown;
+    private volatile bool _isShuttingDown;
     private bool _ownsMutex;
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -127,11 +132,16 @@ public partial class App : Application
 
     private async Task InitializeSyncStackAsync(bool initialPaused)
     {
+        if (_isShuttingDown || _credentials is null || _historyStore is null || _echoSuppressor is null)
+        {
+            return;
+        }
+
         var engine = new SyncEngine(
-            localDeviceId: _credentials!.DeviceId,
+            localDeviceId: _credentials.DeviceId,
             pairingSecretBase64: _credentials.PairingSecretBase64,
-            historyStore: _historyStore!,
-            echoSuppressor: _echoSuppressor!,
+            historyStore: _historyStore,
+            echoSuppressor: _echoSuppressor,
             log: _log);
 
         engine.IsPaused = initialPaused;
@@ -142,44 +152,116 @@ public partial class App : Application
 
         var server = new ClipBridgeWsServer(engine, _log);
 
+        if (_isShuttingDown)
+        {
+            DetachEngineEvents(engine);
+            await DisposeServerWithTimeoutAsync(server);
+            return;
+        }
+
         _syncEngine = engine;
         _wsServer = server;
 
         await server.RebindOnNetworkChangeAsync();
+
+        if (_isShuttingDown)
+        {
+            DetachEngineEvents(engine);
+            if (ReferenceEquals(_syncEngine, engine))
+            {
+                _syncEngine = null;
+            }
+
+            if (ReferenceEquals(_wsServer, server))
+            {
+                _wsServer = null;
+            }
+
+            await DisposeServerWithTimeoutAsync(server);
+        }
     }
 
     private async Task RegeneratePairingSecretAsync()
     {
-        if (_secretStore is null || _credentials is null)
+        if (_isShuttingDown || _secretStore is null || _credentials is null || _historyStore is null || _echoSuppressor is null)
         {
             return;
         }
 
-        var preservedPaused = _syncEngine?.IsPaused ?? false;
-        var oldEngine = _syncEngine;
-        var oldServer = _wsServer;
-
-        if (oldEngine is not null)
+        if (!_regenerateGate.Wait(0))
         {
-            oldEngine.RemoteClipboardApplyRequested -= OnRemoteClipboardApplyRequested;
-            oldEngine.HistoryChanged -= OnHistoryChanged;
-            oldEngine.StatusChanged -= OnStatusChanged;
-            oldEngine.NoticeRaised -= OnNoticeRaised;
+            return;
         }
 
-        if (oldServer is not null)
+        try
         {
-            await DisposeServerWithTimeoutAsync(oldServer);
-        }
+            if (_isShuttingDown)
+            {
+                return;
+            }
 
-        _credentials = _secretStore.RegenerateSecret(_credentials.DeviceId);
-        await InitializeSyncStackAsync(preservedPaused);
+            // Persist the new secret BEFORE tearing down the active engine/server so write failures leave sync alive.
+            var newCredentials = _secretStore.RegenerateSecret(_credentials.DeviceId);
+            if (_isShuttingDown)
+            {
+                return;
+            }
+
+            _credentials = newCredentials;
+
+            var preservedPaused = _syncEngine?.IsPaused ?? false;
+            var oldEngine = _syncEngine;
+            var oldServer = Interlocked.Exchange(ref _wsServer, null);
+
+            if (oldEngine is not null)
+            {
+                DetachEngineEvents(oldEngine);
+                if (ReferenceEquals(_syncEngine, oldEngine))
+                {
+                    _syncEngine = null;
+                }
+            }
+
+            if (oldServer is not null)
+            {
+                await DisposeServerWithTimeoutAsync(oldServer);
+            }
+
+            if (_isShuttingDown)
+            {
+                return;
+            }
+
+            await InitializeSyncStackAsync(preservedPaused);
+        }
+        finally
+        {
+            _regenerateGate.Release();
+        }
+    }
+
+    private void DetachEngineEvents(SyncEngine engine)
+    {
+        engine.RemoteClipboardApplyRequested -= OnRemoteClipboardApplyRequested;
+        engine.HistoryChanged -= OnHistoryChanged;
+        engine.StatusChanged -= OnStatusChanged;
+        engine.NoticeRaised -= OnNoticeRaised;
     }
 
     private void OnLocalClipboardChanged(string text)
     {
         try
         {
+            if (!_suppressedSensitiveHashes.IsEmpty)
+            {
+                var normalized = TextClassifier.NormalizeNewlines(text);
+                var hash = TextClassifier.ComputeHash(normalized);
+                if (ShouldSuppressSensitiveCapture(hash))
+                {
+                    return;
+                }
+            }
+
             _syncEngine?.HandleLocalClipboardText(text);
         }
         catch (Exception ex)
@@ -281,14 +363,45 @@ public partial class App : Application
     {
         try
         {
-            // Suppress capture so pairing secret JSON is never persisted to SQLite history or pushed to a peer.
+            // Record in an expiring local-only map BEFORE writing OS clipboard so EchoSuppressor.RecordRemoteWrite
+            // can never clear it and delayed WM_CLIPBOARDUPDATE events never leak the pairing secret.
             var normalized = TextClassifier.NormalizeNewlines(secretJson);
-            _echoSuppressor?.RecordLocalCopy(TextClassifier.ComputeHash(normalized));
+            var hash = TextClassifier.ComputeHash(normalized);
+            RecordSensitiveLocalHash(hash);
             _clipboardWatcher?.WriteText(secretJson);
         }
         catch (Exception ex)
         {
             _log?.Warn($"Failed to copy pairing JSON locally: {ex.Message}");
+        }
+    }
+
+    private void RecordSensitiveLocalHash(string hash)
+    {
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        PruneExpiredSensitiveHashes(nowMs);
+        var expiryMs = nowMs + SensitiveSuppressDurationMs;
+        _suppressedSensitiveHashes.AddOrUpdate(
+            hash,
+            expiryMs,
+            (_, existingExpiry) => Math.Max(existingExpiry, expiryMs));
+    }
+
+    private bool ShouldSuppressSensitiveCapture(string hash)
+    {
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        PruneExpiredSensitiveHashes(nowMs);
+        return _suppressedSensitiveHashes.TryGetValue(hash, out var expiryMs) && nowMs <= expiryMs;
+    }
+
+    private void PruneExpiredSensitiveHashes(long nowMs)
+    {
+        foreach (var entry in _suppressedSensitiveHashes)
+        {
+            if (nowMs > entry.Value)
+            {
+                _suppressedSensitiveHashes.TryRemove(entry);
+            }
         }
     }
 
@@ -382,19 +495,17 @@ public partial class App : Application
         _trayController?.Dispose();
         _trayController = null;
 
-        if (_syncEngine is not null)
+        var activeEngine = _syncEngine;
+        _syncEngine = null;
+        if (activeEngine is not null)
         {
-            _syncEngine.RemoteClipboardApplyRequested -= OnRemoteClipboardApplyRequested;
-            _syncEngine.HistoryChanged -= OnHistoryChanged;
-            _syncEngine.StatusChanged -= OnStatusChanged;
-            _syncEngine.NoticeRaised -= OnNoticeRaised;
-            _syncEngine = null;
+            DetachEngineEvents(activeEngine);
         }
 
-        if (_wsServer is not null)
+        var activeServer = Interlocked.Exchange(ref _wsServer, null);
+        if (activeServer is not null)
         {
-            await DisposeServerWithTimeoutAsync(_wsServer);
-            _wsServer = null;
+            await DisposeServerWithTimeoutAsync(activeServer);
         }
 
         _historyStore?.Dispose();

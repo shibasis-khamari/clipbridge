@@ -20,6 +20,7 @@ public sealed record DeviceCredentials(
 /// </summary>
 public sealed class SecretStore
 {
+    private static readonly int[] LoadRetryDelaysMs = [50, 100, 150];
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = false
@@ -85,14 +86,14 @@ public sealed class SecretStore
 
     private DeviceCredentials? TryLoadLocked()
     {
+        var protectedBytes = ReadAllBytesWithRetries();
+        if (protectedBytes.Length == 0)
+        {
+            return null;
+        }
+
         try
         {
-            var protectedBytes = File.ReadAllBytes(_filePath);
-            if (protectedBytes.Length == 0)
-            {
-                return null;
-            }
-
             var plainBytes = ProtectedData.Unprotect(protectedBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
             try
             {
@@ -112,10 +113,32 @@ public sealed class SecretStore
                 CryptographicOperations.ZeroMemory(plainBytes);
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or JsonException or FormatException)
+        catch (Exception ex) when (ex is CryptographicException or JsonException or FormatException)
         {
-            _log?.Warn($"Failed to decrypt credentials file ({ex.GetType().Name}).");
+            _log?.Warn($"Failed to decrypt or parse credentials file ({ex.GetType().Name}).");
             return null;
+        }
+    }
+
+    private byte[] ReadAllBytesWithRetries()
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return File.ReadAllBytes(_filePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt >= LoadRetryDelaysMs.Length)
+                {
+                    _log?.Error($"Failed to read credentials file after {LoadRetryDelaysMs.Length} retries ({ex.GetType().Name}).");
+                    throw;
+                }
+
+                _log?.Warn($"Transient error reading credentials file ({ex.GetType().Name}); retrying in {LoadRetryDelaysMs[attempt]} ms.");
+                Thread.Sleep(LoadRetryDelaysMs[attempt]);
+            }
         }
     }
 

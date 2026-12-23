@@ -129,6 +129,7 @@ public partial class PairingWindow : Window
     private async void OnRefreshClicked(object sender, RoutedEventArgs e)
     {
         FeedbackText.Text = string.Empty;
+        RefreshButton.IsEnabled = false;
         try
         {
             await RefreshAsync();
@@ -136,6 +137,10 @@ public partial class PairingWindow : Window
         catch (Exception ex)
         {
             FeedbackText.Text = $"Refresh failed: {ex.Message}";
+        }
+        finally
+        {
+            RefreshButton.IsEnabled = true;
         }
     }
 
@@ -165,6 +170,8 @@ public partial class PairingWindow : Window
         }
 
         RegenerateButton.IsEnabled = false;
+        RefreshButton.IsEnabled = false;
+        CopyJsonButton.IsEnabled = false;
         try
         {
             await _onRegenerateSecretAsync();
@@ -178,6 +185,8 @@ public partial class PairingWindow : Window
         finally
         {
             RegenerateButton.IsEnabled = true;
+            RefreshButton.IsEnabled = true;
+            CopyJsonButton.IsEnabled = true;
         }
     }
 
