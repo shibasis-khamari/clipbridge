@@ -1,0 +1,304 @@
+package com.clipbridge.app.clipboard
+
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Handler
+import android.os.Looper
+import com.clipbridge.app.core.DiagnosticLog
+import com.clipbridge.app.core.EchoSuppressor
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * Applies remote clipboard writes safely on Android 14–16:
+ * - Always calls [EchoSuppressor.recordRemoteWrite] immediately before `setPrimaryClip`.
+ * - Queues the latest pending write while the device is locked and flushes it on `ACTION_USER_PRESENT`.
+ * - Invokes [onFallbackCopyNeeded] if a write still fails while unlocked so Task 8 can post a
+ *   one-tap "Copy from Laptop" notification.
+ */
+class ClipboardWriter internal constructor(
+    private val echoSuppressor: EchoSuppressor,
+    private val log: DiagnosticLog,
+    private val onFallbackCopyNeeded: (text: String) -> Unit,
+    private val isLocked: () -> Boolean,
+    private val setPrimaryClip: (text: String) -> Unit,
+    private val registerUnlockReceiver: (onUnlocked: () -> Unit) -> Unit,
+    private val unregisterUnlockReceiver: () -> Unit
+) {
+    constructor(
+        context: Context,
+        echoSuppressor: EchoSuppressor,
+        log: DiagnosticLog,
+        onFallbackCopyNeeded: (text: String) -> Unit = {}
+    ) : this(
+        echoSuppressor = echoSuppressor,
+        log = log,
+        onFallbackCopyNeeded = onFallbackCopyNeeded,
+        appContext = context.applicationContext ?: context
+    )
+
+    private constructor(
+        echoSuppressor: EchoSuppressor,
+        log: DiagnosticLog,
+        onFallbackCopyNeeded: (text: String) -> Unit,
+        appContext: Context,
+        registrar: UnlockReceiverRegistrar = UnlockReceiverRegistrar(appContext)
+    ) : this(
+        echoSuppressor = echoSuppressor,
+        log = log,
+        onFallbackCopyNeeded = onFallbackCopyNeeded,
+        isLocked = { isKeyguardLocked(appContext) },
+        setPrimaryClip = { text -> writePrimaryClipOnMainThread(appContext, text) },
+        registerUnlockReceiver = registrar::register,
+        unregisterUnlockReceiver = registrar::unregister
+    )
+
+    private val gate = Any()
+    private var pendingClip: PendingClip? = null
+    private var receiverRegistered: Boolean = false
+
+    fun writeLiveText(text: String, hash: String) {
+        if (isLocked()) {
+            queuePendingForUnlock(PendingClip(text, hash))
+            log.info("Keyguard locked; queued remote clipboard write for unlock")
+            return
+        }
+
+        val outcome = attemptWrite(text, hash)
+        when (outcome) {
+            WriteOutcome.SUCCEEDED -> {
+                val shouldUnregister = synchronized(gate) {
+                    if (pendingClip == null && receiverRegistered) {
+                        receiverRegistered = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldUnregister) {
+                    safeUnregisterReceiver()
+                }
+            }
+
+            WriteOutcome.FAILED_LOCKED -> {
+                queuePendingForUnlock(PendingClip(text, hash))
+                log.warn("Clipboard write failed while locked; queued for unlock")
+            }
+
+            WriteOutcome.FAILED_UNLOCKED -> {
+                onFallbackCopyNeeded(text)
+            }
+        }
+    }
+
+    fun flushPendingOnUnlock() {
+        val next = synchronized(gate) {
+            pendingClip.also { pendingClip = null }
+        } ?: run {
+            unregisterIfIdle()
+            return
+        }
+
+        if (isLocked()) {
+            restoreIfNoNewerPending(next)
+            return
+        }
+
+        when (attemptWrite(next.text, next.hash)) {
+            WriteOutcome.SUCCEEDED -> {
+                log.info("Flushed pending remote clipboard write after unlock")
+                unregisterIfIdle()
+            }
+
+            WriteOutcome.FAILED_LOCKED -> {
+                restoreIfNoNewerPending(next)
+                log.warn("Deferred pending clipboard write again because device re-locked")
+            }
+
+            WriteOutcome.FAILED_UNLOCKED -> {
+                unregisterIfIdle()
+                onFallbackCopyNeeded(next.text)
+            }
+        }
+    }
+
+    fun unregister() {
+        val shouldUnregister = synchronized(gate) {
+            pendingClip = null
+            if (receiverRegistered) {
+                receiverRegistered = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldUnregister) {
+            safeUnregisterReceiver()
+        }
+    }
+
+    private fun attemptWrite(text: String, hash: String): WriteOutcome {
+        return try {
+            // Record hash BEFORE touching the system clipboard so the resulting OS event is suppressed.
+            echoSuppressor.recordRemoteWrite(hash)
+            setPrimaryClip(text)
+            WriteOutcome.SUCCEEDED
+        } catch (t: Throwable) {
+            val detail = t.message ?: t.javaClass.simpleName
+            if (isLocked()) {
+                WriteOutcome.FAILED_LOCKED
+            } else {
+                log.error("Clipboard write failed while unlocked: $detail")
+                WriteOutcome.FAILED_UNLOCKED
+            }
+        }
+    }
+
+    private fun queuePendingForUnlock(clip: PendingClip) {
+        val needRegister = synchronized(gate) {
+            pendingClip = clip
+            if (!receiverRegistered) {
+                receiverRegistered = true
+                true
+            } else {
+                false
+            }
+        }
+        if (needRegister) {
+            try {
+                registerUnlockReceiver { flushPendingOnUnlock() }
+            } catch (t: Throwable) {
+                synchronized(gate) { receiverRegistered = false }
+                log.error("Failed to register ACTION_USER_PRESENT receiver: ${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun restoreIfNoNewerPending(clip: PendingClip) {
+        val needRegister = synchronized(gate) {
+            if (pendingClip == null) {
+                pendingClip = clip
+            }
+            if (!receiverRegistered) {
+                receiverRegistered = true
+                true
+            } else {
+                false
+            }
+        }
+        if (needRegister) {
+            try {
+                registerUnlockReceiver { flushPendingOnUnlock() }
+            } catch (_: Throwable) {
+                synchronized(gate) { receiverRegistered = false }
+            }
+        }
+    }
+
+    private fun unregisterIfIdle() {
+        val shouldUnregister = synchronized(gate) {
+            if (pendingClip == null && receiverRegistered) {
+                receiverRegistered = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldUnregister) {
+            safeUnregisterReceiver()
+        }
+    }
+
+    private fun safeUnregisterReceiver() {
+        try {
+            unregisterUnlockReceiver()
+        } catch (_: IllegalArgumentException) {
+            // Receiver was already unregistered.
+        } catch (t: Throwable) {
+            log.warn("Error unregistering ACTION_USER_PRESENT receiver: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    private data class PendingClip(val text: String, val hash: String)
+
+    private enum class WriteOutcome {
+        SUCCEEDED,
+        FAILED_LOCKED,
+        FAILED_UNLOCKED
+    }
+
+    private companion object {
+        const val MAIN_THREAD_TIMEOUT_SECONDS = 2L
+        const val CLIP_LABEL = "ClipBridge"
+
+        fun isKeyguardLocked(context: Context): Boolean {
+            val keyguard = context.getSystemService(KeyguardManager::class.java) ?: return false
+            return keyguard.isKeyguardLocked
+        }
+
+        fun writePrimaryClipOnMainThread(context: Context, text: String) {
+            val mainLooper = Looper.getMainLooper()
+            if (Looper.myLooper() == mainLooper) {
+                applyPrimaryClip(context, text)
+                return
+            }
+
+            val latch = CountDownLatch(1)
+            var failure: Throwable? = null
+            val posted = Handler(mainLooper).post {
+                try {
+                    applyPrimaryClip(context, text)
+                } catch (t: Throwable) {
+                    failure = t
+                } finally {
+                    latch.countDown()
+                }
+            }
+            if (!posted) {
+                throw IllegalStateException("Failed to post clipboard write to main thread")
+            }
+            if (!latch.await(MAIN_THREAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                throw IllegalStateException("Timed out waiting for main-thread clipboard write")
+            }
+            failure?.let { throw it }
+        }
+
+        private fun applyPrimaryClip(context: Context, text: String) {
+            val manager = context.getSystemService(ClipboardManager::class.java)
+                ?: throw IllegalStateException("ClipboardManager service unavailable")
+            manager.setPrimaryClip(ClipData.newPlainText(CLIP_LABEL, text))
+        }
+
+        private class UnlockReceiverRegistrar(
+            private val appContext: Context
+        ) {
+            private var receiver: BroadcastReceiver? = null
+
+            fun register(onUnlocked: () -> Unit) {
+                val created = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context?, intent: Intent?) {
+                        if (intent?.action == Intent.ACTION_USER_PRESENT) {
+                            onUnlocked()
+                        }
+                    }
+                }
+                receiver = created
+                appContext.registerReceiver(
+                    created,
+                    IntentFilter(Intent.ACTION_USER_PRESENT),
+                    Context.RECEIVER_NOT_EXPORTED
+                )
+            }
+
+            fun unregister() {
+                receiver?.let { appContext.unregisterReceiver(it) }
+                receiver = null
+            }
+        }
+    }
+}
