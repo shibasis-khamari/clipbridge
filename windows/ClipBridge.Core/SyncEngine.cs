@@ -54,15 +54,24 @@ public sealed class SyncEngine
     private readonly HashSet<string> _recentSeenIds = new(StringComparer.Ordinal);
     private readonly HashSet<(string OriginDeviceId, long Seq)> _recentSeenOriginSeqs = [];
     private readonly Queue<(string Id, string OriginDeviceId, long Seq)> _recentSeenOrder = new();
-    private readonly Dictionary<string, long> _lastSentUpdatedMsByPeer = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SentMetadataCursor> _lastSentMetadataByPeer = new(StringComparer.Ordinal);
 
     private Func<string, Task>? _activeSender;
     private string? _pendingChallengeNonce;
     private string? _connectedPeerDeviceId;
     private long _latestSessionEpoch;
+    private bool _catchUpCompleted;
     private bool _isPaused;
     private ConnectionStatus _underlyingStatus = ConnectionStatus.TailscaleOff;
     private string _underlyingDetail = "Tailscale off";
+
+    private readonly record struct MetadataKey(string Id, bool IsDeleted, bool IsPinned);
+
+    private sealed class SentMetadataCursor
+    {
+        public long UpdatedMs { get; set; }
+        public HashSet<MetadataKey> KeysAtUpdatedMs { get; } = [];
+    }
 
     /// <summary>
     /// Initializes a new <see cref="SyncEngine"/>.
@@ -313,6 +322,7 @@ public sealed class SyncEngine
             _activeSender = sendAsync;
             _connectedPeerDeviceId = hello.DeviceId;
             _pendingChallengeNonce = null;
+            _catchUpCompleted = false;
             _underlyingStatus = ConnectionStatus.Connected;
             _underlyingDetail = "Connected";
             shouldEmitConnected = !_isPaused;
@@ -330,7 +340,7 @@ public sealed class SyncEngine
             hello.DeviceId,
             hello.PeerLastAckedSeq,
             hello.PeerClearedBeforeMs,
-            out var maxMetadataUpdatedMs);
+            out var sentMetadataEntries);
 
         foreach (var message in catchUp)
         {
@@ -342,9 +352,15 @@ public sealed class SyncEngine
             await sendAsync(message).ConfigureAwait(false);
         }
 
-        if (maxMetadataUpdatedMs > 0)
+        lock (_stateGate)
         {
-            AdvanceLastSentUpdatedMs(hello.DeviceId, maxMetadataUpdatedMs);
+            if (_latestSessionEpoch != activeEpoch)
+            {
+                return;
+            }
+
+            RecordSentMetadataLocked(hello.DeviceId, sentMetadataEntries);
+            _catchUpCompleted = true;
         }
 
         _log?.Info($"Authenticated peer {hello.DeviceId}; queued {catchUp.Count} catch-up message(s).");
@@ -521,15 +537,28 @@ public sealed class SyncEngine
         string peerDeviceId,
         long peerLastAckedSeq,
         long peerClearedBeforeMs,
-        out long maxMetadataUpdatedMs)
+        out List<(MetadataKey Key, long UpdatedMs)> sentMetadataEntries)
     {
         var messages = new List<string>();
-        maxMetadataUpdatedMs = 0;
+        sentMetadataEntries = [];
 
-        long afterUpdatedMs;
+        long queryAfterUpdatedMs;
+        long cursorUpdatedMs;
+        HashSet<MetadataKey>? keysAtCursor;
         lock (_stateGate)
         {
-            _lastSentUpdatedMsByPeer.TryGetValue(peerDeviceId, out afterUpdatedMs);
+            if (_lastSentMetadataByPeer.TryGetValue(peerDeviceId, out var cursor))
+            {
+                cursorUpdatedMs = cursor.UpdatedMs;
+                queryAfterUpdatedMs = Math.Max(0, cursor.UpdatedMs - 1);
+                keysAtCursor = [.. cursor.KeysAtUpdatedMs];
+            }
+            else
+            {
+                cursorUpdatedMs = 0;
+                queryAfterUpdatedMs = 0;
+                keysAtCursor = null;
+            }
         }
 
         var localWatermark = _historyStore.GetLastClearedBeforeMs();
@@ -562,19 +591,35 @@ public sealed class SyncEngine
             }
         }
 
-        AppendHistoryBatches(messages, activeMissed, ref maxMetadataUpdatedMs);
+        AppendHistoryBatches(messages, activeMissed, sentMetadataEntries);
 
         foreach (var deleted in missedTombstones)
         {
             messages.Add(BuildItemDeleteJson(deleted.Id, deleted.DeletedAtMs ?? deleted.UpdatedAtMs, deleted.OriginDeviceId));
-            maxMetadataUpdatedMs = Math.Max(maxMetadataUpdatedMs, deleted.UpdatedAtMs);
+            sentMetadataEntries.Add((new MetadataKey(deleted.Id, IsDeleted: true, IsPinned: deleted.IsPinned), deleted.UpdatedAtMs));
         }
 
         // Offline pin/delete mutations on previously synced local items and on peer-originated items since last successful send.
-        AppendOfflineMetadataUpdates(messages, _localDeviceId, localWatermark, afterUpdatedMs, skipMissedAboveSeq: peerLastAckedSeq, ref maxMetadataUpdatedMs);
+        AppendOfflineMetadataUpdates(
+            messages,
+            _localDeviceId,
+            localWatermark,
+            queryAfterUpdatedMs,
+            cursorUpdatedMs,
+            keysAtCursor,
+            skipMissedAboveSeq: peerLastAckedSeq,
+            sentMetadataEntries);
         if (!string.Equals(peerDeviceId, _localDeviceId, StringComparison.Ordinal))
         {
-            AppendOfflineMetadataUpdates(messages, peerDeviceId, localWatermark, afterUpdatedMs, skipMissedAboveSeq: null, ref maxMetadataUpdatedMs);
+            AppendOfflineMetadataUpdates(
+                messages,
+                peerDeviceId,
+                localWatermark,
+                queryAfterUpdatedMs,
+                cursorUpdatedMs,
+                keysAtCursor,
+                skipMissedAboveSeq: null,
+                sentMetadataEntries);
         }
 
         return messages;
@@ -594,10 +639,10 @@ public sealed class SyncEngine
         }
 
         HistoryChanged?.Invoke();
-        var (sent, peerDeviceId) = await SendIfConnectedAsync(BuildItemPinJson(id, pinned, nowMs, _localDeviceId)).ConfigureAwait(false);
+        var (sent, peerDeviceId, epoch) = await SendIfConnectedAsync(BuildItemPinJson(id, pinned, nowMs, _localDeviceId)).ConfigureAwait(false);
         if (sent && peerDeviceId is not null)
         {
-            AdvanceLastSentUpdatedMs(peerDeviceId, nowMs);
+            RecordLiveSentMetadataIfCompleted(peerDeviceId, epoch, new MetadataKey(id, IsDeleted: false, IsPinned: pinned), nowMs);
         }
     }
 
@@ -615,10 +660,10 @@ public sealed class SyncEngine
         }
 
         HistoryChanged?.Invoke();
-        var (sent, peerDeviceId) = await SendIfConnectedAsync(BuildItemDeleteJson(id, nowMs, _localDeviceId)).ConfigureAwait(false);
+        var (sent, peerDeviceId, epoch) = await SendIfConnectedAsync(BuildItemDeleteJson(id, nowMs, _localDeviceId)).ConfigureAwait(false);
         if (sent && peerDeviceId is not null)
         {
-            AdvanceLastSentUpdatedMs(peerDeviceId, nowMs);
+            RecordLiveSentMetadataIfCompleted(peerDeviceId, epoch, new MetadataKey(id, IsDeleted: true, IsPinned: false), nowMs);
         }
     }
 
@@ -910,14 +955,27 @@ public sealed class SyncEngine
         List<string> messages,
         string originDeviceId,
         long localWatermark,
-        long afterUpdatedMs,
+        long queryAfterUpdatedMs,
+        long cursorUpdatedMs,
+        HashSet<MetadataKey>? keysAtCursor,
         long? skipMissedAboveSeq,
-        ref long maxMetadataUpdatedMs)
+        List<(MetadataKey Key, long UpdatedMs)> sentMetadataEntries)
     {
-        var modified = _historyStore.GetModifiedItemsSince(originDeviceId, afterUpdatedMs);
+        var modified = _historyStore.GetModifiedItemsSince(originDeviceId, queryAfterUpdatedMs);
         foreach (var item in modified)
         {
             if (skipMissedAboveSeq.HasValue && item.Seq > skipMissedAboveSeq.Value)
+            {
+                continue;
+            }
+
+            if (item.UpdatedAtMs < cursorUpdatedMs)
+            {
+                continue;
+            }
+
+            var key = new MetadataKey(item.Id, item.IsDeleted, item.IsPinned);
+            if (item.UpdatedAtMs == cursorUpdatedMs && keysAtCursor is not null && keysAtCursor.Contains(key))
             {
                 continue;
             }
@@ -927,13 +985,13 @@ public sealed class SyncEngine
                 if (ShouldEmitCatchUpDelete(item, localWatermark))
                 {
                     messages.Add(BuildItemDeleteJson(item.Id, item.DeletedAtMs ?? item.UpdatedAtMs, _localDeviceId));
-                    maxMetadataUpdatedMs = Math.Max(maxMetadataUpdatedMs, item.UpdatedAtMs);
+                    sentMetadataEntries.Add((key, item.UpdatedAtMs));
                 }
             }
             else if (item.IsPinned || item.UpdatedAtMs > item.CreatedAtMs)
             {
                 messages.Add(BuildItemPinJson(item.Id, item.IsPinned, item.UpdatedAtMs, _localDeviceId));
-                maxMetadataUpdatedMs = Math.Max(maxMetadataUpdatedMs, item.UpdatedAtMs);
+                sentMetadataEntries.Add((key, item.UpdatedAtMs));
             }
         }
     }
@@ -943,7 +1001,10 @@ public sealed class SyncEngine
         item.CreatedAtMs > localWatermark ||
         item.DeletedAtMs != localWatermark;
 
-    private void AppendHistoryBatches(List<string> messages, List<ClipItem> activeItems, ref long maxMetadataUpdatedMs)
+    private void AppendHistoryBatches(
+        List<string> messages,
+        List<ClipItem> activeItems,
+        List<(MetadataKey Key, long UpdatedMs)> sentMetadataEntries)
     {
         if (activeItems.Count == 0)
         {
@@ -951,8 +1012,8 @@ public sealed class SyncEngine
         }
 
         var chunk = new List<byte[]>(Math.Min(activeItems.Count, MaxBatchItems));
+        var chunkMetadata = new List<(MetadataKey Key, long UpdatedMs)>(Math.Min(activeItems.Count, MaxBatchItems));
         var chunkBytes = HistoryBatchPrefixUtf8.Length + HistoryBatchSuffixUtf8.Length;
-        long chunkMaxUpdatedMs = 0;
 
         foreach (var item in activeItems)
         {
@@ -980,22 +1041,22 @@ public sealed class SyncEngine
             if (chunk.Count > 0 && (chunk.Count >= MaxBatchItems || chunkBytes + separatorBytes + wireItemBytes.Length > MaxBatchBytes))
             {
                 messages.Add(AssembleHistoryBatchJson(chunk));
-                maxMetadataUpdatedMs = Math.Max(maxMetadataUpdatedMs, chunkMaxUpdatedMs);
+                sentMetadataEntries.AddRange(chunkMetadata);
                 chunk.Clear();
+                chunkMetadata.Clear();
                 chunkBytes = HistoryBatchPrefixUtf8.Length + HistoryBatchSuffixUtf8.Length;
-                chunkMaxUpdatedMs = 0;
                 separatorBytes = 0;
             }
 
             chunk.Add(wireItemBytes);
+            chunkMetadata.Add((new MetadataKey(item.Id, IsDeleted: false, IsPinned: item.IsPinned), item.UpdatedAtMs));
             chunkBytes += separatorBytes + wireItemBytes.Length;
-            chunkMaxUpdatedMs = Math.Max(chunkMaxUpdatedMs, item.UpdatedAtMs);
         }
 
         if (chunk.Count > 0)
         {
             messages.Add(AssembleHistoryBatchJson(chunk));
-            maxMetadataUpdatedMs = Math.Max(maxMetadataUpdatedMs, chunkMaxUpdatedMs);
+            sentMetadataEntries.AddRange(chunkMetadata);
         }
     }
 
@@ -1035,13 +1096,58 @@ public sealed class SyncEngine
         }
     }
 
-    private void AdvanceLastSentUpdatedMs(string peerDeviceId, long updatedMs)
+    private void RecordSentMetadataLocked(string peerDeviceId, List<(MetadataKey Key, long UpdatedMs)> entries)
+    {
+        if (entries.Count == 0)
+        {
+            return;
+        }
+
+        if (!_lastSentMetadataByPeer.TryGetValue(peerDeviceId, out var cursor))
+        {
+            cursor = new SentMetadataCursor();
+            _lastSentMetadataByPeer[peerDeviceId] = cursor;
+        }
+
+        foreach (var (key, updatedMs) in entries)
+        {
+            if (updatedMs > cursor.UpdatedMs)
+            {
+                cursor.UpdatedMs = updatedMs;
+                cursor.KeysAtUpdatedMs.Clear();
+                cursor.KeysAtUpdatedMs.Add(key);
+            }
+            else if (updatedMs == cursor.UpdatedMs)
+            {
+                cursor.KeysAtUpdatedMs.Add(key);
+            }
+        }
+    }
+
+    private void RecordLiveSentMetadataIfCompleted(string peerDeviceId, long sentEpoch, MetadataKey key, long updatedMs)
     {
         lock (_stateGate)
         {
-            if (!_lastSentUpdatedMsByPeer.TryGetValue(peerDeviceId, out var current) || updatedMs > current)
+            if (_latestSessionEpoch != sentEpoch || !_catchUpCompleted)
             {
-                _lastSentUpdatedMsByPeer[peerDeviceId] = updatedMs;
+                return;
+            }
+
+            if (!_lastSentMetadataByPeer.TryGetValue(peerDeviceId, out var cursor))
+            {
+                cursor = new SentMetadataCursor();
+                _lastSentMetadataByPeer[peerDeviceId] = cursor;
+            }
+
+            if (updatedMs > cursor.UpdatedMs)
+            {
+                cursor.UpdatedMs = updatedMs;
+                cursor.KeysAtUpdatedMs.Clear();
+                cursor.KeysAtUpdatedMs.Add(key);
+            }
+            else if (updatedMs == cursor.UpdatedMs)
+            {
+                cursor.KeysAtUpdatedMs.Add(key);
             }
         }
     }
@@ -1201,30 +1307,32 @@ public sealed class SyncEngine
         }
     }
 
-    private async Task<(bool Sent, string? PeerDeviceId)> SendIfConnectedAsync(string json)
+    private async Task<(bool Sent, string? PeerDeviceId, long Epoch)> SendIfConnectedAsync(string json)
     {
         Func<string, Task>? sender;
         string? peerDeviceId;
+        long epoch;
         lock (_stateGate)
         {
             sender = _activeSender;
             peerDeviceId = _connectedPeerDeviceId;
+            epoch = _latestSessionEpoch;
         }
 
         if (sender is null)
         {
-            return (false, null);
+            return (false, null, 0);
         }
 
         try
         {
             await sender(json).ConfigureAwait(false);
-            return (true, peerDeviceId);
+            return (true, peerDeviceId, epoch);
         }
         catch (Exception ex)
         {
             _log?.Warn($"Outbound sync send failed: {ex.Message}");
-            return (false, null);
+            return (false, null, 0);
         }
     }
 

@@ -825,4 +825,130 @@ public sealed class SyncEngineTests : IDisposable
         Assert.Contains(sent2, m => m.Contains("goes to epoch 2", StringComparison.Ordinal));
         Assert.Empty(sent1);
     }
+
+    [Fact]
+    public async Task Mutations_WhenSenderCancelsOrDisposes_DoNotAdvanceMetadataCursor_AndNextReconnectEmitsThem()
+    {
+        var (engine, store, _, _) = CreateHarness();
+        using var _ = store;
+
+        engine.HandleLocalClipboardText("pin-target");
+        _nowMs += 100;
+        engine.HandleLocalClipboardText("del-target");
+
+        var items = store.Search(string.Empty, HistoryFilter.All);
+        var pinTarget = items.Single(i => i.Text == "pin-target");
+        var delTarget = items.Single(i => i.Text == "del-target");
+
+        // Authenticate first so _connectedPeerDeviceId is set and _catchUpCompleted is true.
+        await engine.ActivateAuthenticatedPeerAsync(
+            new HelloInfo(PhoneId, PeerLastAckedSeq: 2, PeerClearedBeforeMs: 0),
+            _ => Task.CompletedTask);
+
+        // Replace sender with one that fails with OperationCanceledException / ObjectDisposedException (dropped send).
+        var call = 0;
+        engine.SetActiveSender(_ => ++call == 1
+            ? Task.FromException(new OperationCanceledException("Peer session closed before send."))
+            : Task.FromException(new ObjectDisposedException("PeerSession", "Peer session is closing or closed.")));
+
+        _nowMs += 100;
+        await engine.PinItemAsync(pinTarget.Id, true);
+        _nowMs += 100;
+        await engine.DeleteItemAsync(delTarget.Id);
+
+        // Neither mutation may have advanced _lastSentMetadataByPeer; next reconnect must emit both.
+        var catchUp = engine.BuildCatchUpMessages(PhoneId, peerLastAckedSeq: 2, peerClearedBeforeMs: 0);
+        Assert.Contains(catchUp, m => Parse(m).RootElement.GetProperty("type").GetString() == "item_pin" &&
+                                      Parse(m).RootElement.GetProperty("id").GetString() == pinTarget.Id);
+        Assert.Contains(catchUp, m => Parse(m).RootElement.GetProperty("type").GetString() == "item_delete" &&
+                                      Parse(m).RootElement.GetProperty("id").GetString() == delTarget.Id);
+    }
+
+    [Fact]
+    public async Task ActivateAuthenticatedPeerAsync_EpochInvalidatedMidCatchUp_DoesNotAdvanceMetadataCursor()
+    {
+        var (engine, store, _, _) = CreateHarness();
+        using var _ = store;
+
+        engine.HandleLocalClipboardText("a");
+        _nowMs += 100;
+        engine.HandleLocalClipboardText("b");
+
+        var items = store.Search(string.Empty, HistoryFilter.All);
+        _nowMs += 100;
+        await engine.PinItemAsync(items[0].Id, true);
+        _nowMs += 100;
+        await engine.PinItemAsync(items[1].Id, true);
+
+        var epoch1 = engine.AdvanceSessionEpoch();
+        var count = 0;
+        await engine.ActivateAuthenticatedPeerAsync(
+            new HelloInfo(PhoneId, PeerLastAckedSeq: 2, PeerClearedBeforeMs: 0),
+            _ =>
+            {
+                // Supersede epoch right after hello_ack + first item_pin so catch-up aborts before completion.
+                if (++count == 2)
+                {
+                    engine.AdvanceSessionEpoch();
+                }
+
+                return Task.CompletedTask;
+            },
+            epoch1);
+
+        var catchUp = engine.BuildCatchUpMessages(PhoneId, peerLastAckedSeq: 2, peerClearedBeforeMs: 0);
+        var pinIds = catchUp
+            .Select(m => Parse(m).RootElement.Clone())
+            .Where(e => e.GetProperty("type").GetString() == "item_pin")
+            .Select(e => e.GetProperty("id").GetString())
+            .ToHashSet();
+
+        Assert.Contains(items[0].Id, pinIds);
+        Assert.Contains(items[1].Id, pinIds);
+    }
+
+    [Fact]
+    public async Task MetadataCursor_SameMillisecondTie_EmitsSecondOfflineEditWithoutReEmittingFirst()
+    {
+        var (engine, store, _, _) = CreateHarness();
+        using var _ = store;
+
+        engine.HandleLocalClipboardText("first");
+        _nowMs += 100;
+        engine.HandleLocalClipboardText("second");
+
+        var items = store.Search(string.Empty, HistoryFilter.All);
+        var first = items.Single(i => i.Text == "first");
+        var second = items.Single(i => i.Text == "second");
+
+        // Pin first at tieMs and deliver on reconnect.
+        _nowMs += 100;
+        var tieMs = _nowMs;
+        await engine.PinItemAsync(first.Id, true);
+
+        var sent1 = new List<string>();
+        await engine.ActivateAuthenticatedPeerAsync(
+            new HelloInfo(PhoneId, PeerLastAckedSeq: 2, PeerClearedBeforeMs: 0),
+            msg => { sent1.Add(msg); return Task.CompletedTask; });
+        Assert.Contains(sent1, m => m.Contains(first.Id, StringComparison.Ordinal));
+
+        // Edit second offline at the EXACT SAME timestamp tieMs.
+        engine.SetActiveSender(null);
+        Assert.Equal(tieMs, _nowMs);
+        await engine.PinItemAsync(second.Id, true);
+
+        var sent2 = new List<string>();
+        await engine.ActivateAuthenticatedPeerAsync(
+            new HelloInfo(PhoneId, PeerLastAckedSeq: 2, PeerClearedBeforeMs: 0),
+            msg => { sent2.Add(msg); return Task.CompletedTask; });
+
+        var pins2 = sent2
+            .Select(m => Parse(m).RootElement.Clone())
+            .Where(e => e.GetProperty("type").GetString() == "item_pin")
+            .Select(e => e.GetProperty("id").GetString())
+            .ToList();
+
+        Assert.DoesNotContain(first.Id, pins2);
+        Assert.Contains(second.Id, pins2);
+    }
 }

@@ -401,4 +401,84 @@ public sealed class WsServerIntegrationTests : IDisposable
         await server.DisposeAsync();
         await Task.WhenAll(sendTasks);
     }
+
+    [Fact]
+    public async Task ClosingSession_DoesNotLosePinItemOnReconnect()
+    {
+        var (server, engine, store) = CreateServerHarness();
+        using var storeScope = store;
+        await using var serverScope = server;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        await server.StartAsync(IPAddress.Loopback, 0, cts.Token);
+        var port = server.BoundPort!.Value;
+
+        using var first = new ClientWebSocket();
+        _ = await AuthenticateClientAsync(first, port, cts.Token); // hello_ack
+
+        engine.HandleLocalClipboardText("pin-across-close");
+        var item = store.Search(string.Empty, HistoryFilter.All).Single();
+        var pushedJson = await ReceiveTextAsync(first, cts.Token);
+        Assert.Contains(item.Id, pushedJson);
+
+        // Trigger server-initiated 4004 close and immediately pin the item while session is closing/closed.
+        await SendTextAsync(first, "{malformed", cts.Token);
+        var pinTask = engine.PinItemAsync(item.Id, true);
+
+        // Capture whether client1 happened to receive the pin before closing.
+        var receivedOnFirst = false;
+        var closeCode = (WebSocketCloseStatus?)null;
+        var buf = new byte[4096];
+        while (closeCode is null)
+        {
+            var res = await first.ReceiveAsync(buf, cts.Token);
+            if (res.MessageType == WebSocketMessageType.Close)
+            {
+                closeCode = res.CloseStatus;
+            }
+            else if (res.MessageType == WebSocketMessageType.Text)
+            {
+                var msg = Encoding.UTF8.GetString(buf, 0, res.Count);
+                if (msg.Contains("\"item_pin\"", StringComparison.Ordinal) && msg.Contains(item.Id, StringComparison.Ordinal))
+                {
+                    receivedOnFirst = true;
+                }
+            }
+        }
+
+        await pinTask;
+        Assert.Equal((WebSocketCloseStatus)4004, closeCode);
+
+        // Wait briefly so the server has finished deactivating client1, then reconnect as client2.
+        await Task.Delay(50, cts.Token);
+        using var second = new ClientWebSocket();
+        await second.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws"), cts.Token);
+        var challengeJson = await ReceiveTextAsync(second, cts.Token);
+        using var challengeDoc = JsonDocument.Parse(challengeJson);
+        var nonce = challengeDoc.RootElement.GetProperty("nonce").GetString()!;
+        var ts = _nowMs;
+        var hello = JsonSerializer.Serialize(new
+        {
+            v = 1,
+            type = "hello",
+            device_id = PhoneId,
+            device_name = "Test Phone",
+            timestamp_ms = ts,
+            nonce,
+            auth_proof = PairingAuth.ComputeHmacHex(_secretBase64, PhoneId, ts, nonce),
+            last_seen_seq_by_peer = new Dictionary<string, long> { [LaptopId] = item.Seq },
+            last_cleared_before_ms = 0
+        });
+        await SendTextAsync(second, hello, cts.Token);
+        _ = await ReceiveTextAsync(second, cts.Token); // hello_ack
+
+        if (!receivedOnFirst)
+        {
+            var catchUpMsg = await ReceiveTextAsync(second, cts.Token);
+            using var doc = JsonDocument.Parse(catchUpMsg);
+            Assert.Equal("item_pin", doc.RootElement.GetProperty("type").GetString());
+            Assert.Equal(item.Id, doc.RootElement.GetProperty("id").GetString());
+            Assert.True(doc.RootElement.GetProperty("is_pinned").GetBoolean());
+        }
+    }
 }

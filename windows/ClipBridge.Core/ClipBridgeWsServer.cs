@@ -509,6 +509,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
                 catch (ProtocolViolationException ex)
                 {
                     _log?.Warn($"Closing peer connection ({ex.CloseCode}): {ex.Message}");
+                    DeactivateIfCurrentSession(session);
                     await CloseAndDisposeSessionAsync(session, ex.CloseCode, ex.Message).ConfigureAwait(false);
                     return;
                 }
@@ -525,6 +526,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
                 catch (ProtocolViolationException ex)
                 {
                     _log?.Warn($"Closing peer connection ({ex.CloseCode}): {ex.Message}");
+                    DeactivateIfCurrentSession(session);
                     await CloseAndDisposeSessionAsync(session, ex.CloseCode, ex.Message).ConfigureAwait(false);
                     return;
                 }
@@ -542,27 +544,32 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         {
             if (session is not null)
             {
-                var wasCurrent = false;
-                lock (_sessionGate)
-                {
-                    if (ReferenceEquals(_activeSession, session))
-                    {
-                        _activeSession = null;
-                        wasCurrent = true;
-                    }
-                }
-
-                if (wasCurrent)
-                {
-                    _syncEngine.DeactivatePeer(session.SendJsonAsync, ConnectionStatus.Reconnecting, "Waiting for phone connection");
-                }
-
+                DeactivateIfCurrentSession(session);
                 await session.DisposeAsync().ConfigureAwait(false);
             }
             else
             {
                 webSocket?.Dispose();
             }
+        }
+    }
+
+    private void DeactivateIfCurrentSession(PeerSession session)
+    {
+        var wasCurrent = false;
+        lock (_sessionGate)
+        {
+            if (ReferenceEquals(_activeSession, session))
+            {
+                _activeSession = null;
+                _syncEngine.AdvanceSessionEpoch();
+                wasCurrent = true;
+            }
+        }
+
+        if (wasCurrent)
+        {
+            _syncEngine.DeactivatePeer(session.SendJsonAsync, ConnectionStatus.Reconnecting, "Waiting for phone connection");
         }
     }
 
@@ -814,16 +821,24 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
 
         public Task SendJsonAsync(string json, CancellationToken ct)
         {
-            if (Volatile.Read(ref _closeRequested) != 0 || ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested)
             {
-                return ct.IsCancellationRequested ? Task.FromCanceled(ct) : Task.CompletedTask;
+                return Task.FromCanceled(ct);
+            }
+
+            if (Volatile.Read(ref _closeRequested) != 0)
+            {
+                return Task.FromException(
+                    Volatile.Read(ref _terminalError) ??
+                    new ObjectDisposedException(nameof(PeerSession), "Peer session is closing or closed."));
             }
 
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!_outbound.Writer.TryWrite((json, tcs)))
             {
-                var err = Volatile.Read(ref _terminalError);
-                return err is not null ? Task.FromException(err) : Task.CompletedTask;
+                return Task.FromException(
+                    Volatile.Read(ref _terminalError) ??
+                    new ObjectDisposedException(nameof(PeerSession), "Peer session is closing or closed."));
             }
 
             if (ct.CanBeCanceled)
@@ -955,8 +970,11 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
 
                     if (Volatile.Read(ref _closeRequested) != 0 || Socket.State != WebSocketState.Open)
                     {
-                        done.TrySetResult();
-                        continue;
+                        var closedEx = Volatile.Read(ref _terminalError) ??
+                                       new OperationCanceledException("Peer session closed before send.");
+                        failure ??= closedEx;
+                        done.TrySetException(closedEx);
+                        break;
                     }
 
                     var acquired = false;
@@ -967,8 +985,11 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
 
                         if (Volatile.Read(ref _closeRequested) != 0 || Socket.State != WebSocketState.Open)
                         {
-                            done.TrySetResult();
-                            continue;
+                            var closedEx = Volatile.Read(ref _terminalError) ??
+                                           new OperationCanceledException("Peer session closed before send.");
+                            failure ??= closedEx;
+                            done.TrySetException(closedEx);
+                            break;
                         }
 
                         var bytes = Encoding.UTF8.GetBytes(json);
