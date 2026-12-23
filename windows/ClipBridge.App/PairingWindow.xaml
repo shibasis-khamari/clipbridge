@@ -1,0 +1,222 @@
+<Window x:Class="ClipBridge.App.PairingWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Pair Phone — ClipBridge"
+        Width="430"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WindowBg}"
+        Foreground="{DynamicResource PrimaryText}"
+        FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif">
+    <Window.Resources>
+        <Style x:Key="SecondaryBtnStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource SurfaceBg}" />
+            <Setter Property="Foreground" Value="{DynamicResource PrimaryText}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="12,7" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="BtnBorder"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="BtnBorder" Property="Background" Value="{DynamicResource SurfaceHoverBg}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.5" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PrimaryBtnStyle" TargetType="Button" BasedOn="{StaticResource SecondaryBtnStyle}">
+            <Setter Property="Background" Value="{DynamicResource AccentBg}" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentText}" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="BtnBorder"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="BtnBorder" Property="Background" Value="{DynamicResource AccentHoverBg}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.5" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="DangerBtnStyle" TargetType="Button" BasedOn="{StaticResource SecondaryBtnStyle}">
+            <Setter Property="Foreground" Value="{DynamicResource DangerText}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="BtnBorder"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="BtnBorder" Property="Background" Value="{DynamicResource DangerHoverBg}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.5" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <StackPanel Margin="20">
+        <TextBlock Text="Pair Your Android Phone"
+                   FontSize="19"
+                   FontWeight="SemiBold"
+                   Foreground="{DynamicResource PrimaryText}" />
+        <TextBlock Text="Scan this QR code from the ClipBridge Android app over Tailscale."
+                   FontSize="12.5"
+                   Foreground="{DynamicResource SecondaryText}"
+                   TextWrapping="Wrap"
+                   Margin="0,4,0,14" />
+
+        <!-- Tailscale status card -->
+        <Border Background="{DynamicResource SurfaceBg}"
+                BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="12,10"
+                Margin="0,0,0,14">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Orientation="Vertical" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="TailscaleDot"
+                                 Width="8"
+                                 Height="8"
+                                 Fill="#F59E0B"
+                                 Margin="0,0,7,0"
+                                 VerticalAlignment="Center" />
+                        <TextBlock x:Name="TailscaleStatusText"
+                                   Text="Tailscale not detected"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource PrimaryText}" />
+                    </StackPanel>
+                    <TextBlock x:Name="EndpointText"
+                               Text="Waiting for a 100.x.y.z address"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource SecondaryText}"
+                               Margin="15,2,0,0" />
+                </StackPanel>
+
+                <Button Grid.Column="1"
+                        Content="Refresh"
+                        Style="{StaticResource SecondaryBtnStyle}"
+                        Padding="10,5"
+                        VerticalAlignment="Center"
+                        Click="OnRefreshClicked" />
+            </Grid>
+        </Border>
+
+        <!-- QR Code panel (shown when Tailscale IP is detected) -->
+        <StackPanel x:Name="QrPanel" Visibility="Collapsed">
+            <Border Background="White"
+                    BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Padding="14"
+                    HorizontalAlignment="Center"
+                    Margin="0,0,0,12">
+                <Image x:Name="QrImage"
+                       Width="248"
+                       Height="248"
+                       RenderOptions.BitmapScalingMode="NearestNeighbor" />
+            </Border>
+
+            <TextBlock x:Name="DeviceIdText"
+                       Text=""
+                       FontSize="11"
+                       Foreground="{DynamicResource MutedText}"
+                       HorizontalAlignment="Center"
+                       Margin="0,0,0,12" />
+
+            <Button x:Name="CopyJsonButton"
+                    Content="Copy Setup JSON"
+                    Style="{StaticResource PrimaryBtnStyle}"
+                    Click="OnCopyJsonClicked"
+                    Margin="0,0,0,8" />
+
+            <Button x:Name="RegenerateButton"
+                    Content="Regenerate Pairing Secret"
+                    Style="{StaticResource DangerBtnStyle}"
+                    Click="OnRegenerateClicked" />
+        </StackPanel>
+
+        <!-- Tailscale missing panel -->
+        <Border x:Name="TailscaleOffPanel"
+                Background="{DynamicResource SurfaceBg}"
+                BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="16"
+                Visibility="Visible">
+            <StackPanel>
+                <TextBlock Text="Turn on Tailscale to pair"
+                           FontSize="14"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource PrimaryText}"
+                           Margin="0,0,0,6" />
+                <TextBlock Text="ClipBridge binds strictly to your private Tailscale IPv4 address (100.64.0.0/10) — never to public or local Wi-Fi interfaces."
+                           FontSize="12.5"
+                           Foreground="{DynamicResource SecondaryText}"
+                           TextWrapping="Wrap"
+                           Margin="0,0,0,8" />
+                <TextBlock Text="1. Open Tailscale on this PC and sign in.&#x0a;2. Ensure Tailscale is connected.&#x0a;3. Click Refresh above."
+                           FontSize="12.5"
+                           LineHeight="19"
+                           Foreground="{DynamicResource SecondaryText}" />
+            </StackPanel>
+        </Border>
+
+        <TextBlock x:Name="FeedbackText"
+                   Text=""
+                   FontSize="12"
+                   FontWeight="Medium"
+                   Foreground="{DynamicResource AccentSoftText}"
+                   HorizontalAlignment="Center"
+                   Margin="0,10,0,0"
+                   MinHeight="16" />
+    </StackPanel>
+</Window>
