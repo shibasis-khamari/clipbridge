@@ -760,13 +760,13 @@ public sealed class SyncEngine
             HistoryChanged?.Invoke();
         }
 
-        await sendAsync(BuildAckJson(item.Id, item.OriginDeviceId, item.Seq)).ConfigureAwait(false);
-
         if (!IsPaused && !isExactReplay && !result.SkippedByWatermark)
         {
             _echoSuppressor.RecordRemoteWrite(hash);
             RemoteClipboardApplyRequested?.Invoke(normalized, true);
         }
+
+        await sendAsync(BuildAckJson(item.Id, item.OriginDeviceId, item.Seq)).ConfigureAwait(false);
     }
 
     private void HandleAck(JsonElement root)
