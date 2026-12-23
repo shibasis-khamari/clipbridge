@@ -24,6 +24,7 @@ import com.clipbridge.app.data.HistoryDatabase
 import com.clipbridge.app.data.HistoryRepository
 import com.clipbridge.app.data.SecurePrefs
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -86,8 +87,15 @@ object ClipBridgeStateHolder {
  * - Pause/resume, Share/Tile manual send, History pin/delete/clear/re-push, and pairing reload
  */
 class ClipBridgeService : Service() {
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceJob = SupervisorJob()
+    private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (::log.isInitialized) {
+            log.error("Unhandled service coroutine error: ${throwable.message ?: throwable.javaClass.simpleName}")
+        }
+    }
+    private val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO + coroutineExceptionHandler)
     private val isDestroying = AtomicBoolean(false)
+    private val dbCloseScheduled = AtomicBoolean(false)
     private val reconnectSignal = Channel<Unit>(Channel.CONFLATED)
 
     private lateinit var log: DiagnosticLog
@@ -408,6 +416,9 @@ class ClipBridgeService : Service() {
 
     override fun onDestroy() {
         isDestroying.set(true)
+        synchronized(coordinatorGate) {
+            coordinator?.detach()
+        }
         connectionLoopJob?.cancel()
         pruneLoopJob?.cancel()
         closeActiveWebSocket(NORMAL_CLOSE_CODE, "Service destroyed")
@@ -421,14 +432,23 @@ class ClipBridgeService : Service() {
         } catch (_: Exception) {
         }
         CopyFallbackStore.setBeforeWriteHook(null)
+        // Cancel serviceScope first and close Room only after all in-flight DB coroutines exit,
+        // avoiding IllegalStateException on a closed database pool without blocking main thread.
+        val dbToClose = if (::historyDatabase.isInitialized) historyDatabase else null
         serviceScope.cancel()
+        if (dbToClose != null && dbCloseScheduled.compareAndSet(false, true)) {
+            serviceJob.invokeOnCompletion {
+                Thread({
+                    try {
+                        dbToClose.close()
+                    } catch (_: Exception) {
+                    }
+                }, "clipbridge-db-close").apply { isDaemon = true }.start()
+            }
+        }
         try {
             okHttpClient.dispatcher.executorService.shutdown()
             okHttpClient.connectionPool.evictAll()
-        } catch (_: Exception) {
-        }
-        try {
-            historyDatabase.close()
         } catch (_: Exception) {
         }
         super.onDestroy()
@@ -445,12 +465,12 @@ class ClipBridgeService : Service() {
     }
 
     private fun rebuildCoordinator(payload: PairingPayload?, paused: Boolean) {
-        val created = if (payload == null) {
-            null
-        } else {
+        val previous: AndroidSyncCoordinator?
+        var created: AndroidSyncCoordinator? = null
+        if (payload != null) {
             val phoneDeviceId = securePrefs.getOrCreatePhoneDeviceId()
             val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" }
-            AndroidSyncCoordinator(
+            created = AndroidSyncCoordinator(
                 localDeviceId = phoneDeviceId,
                 deviceName = deviceName,
                 expectedPeerDeviceId = payload.laptopDeviceId,
@@ -460,26 +480,41 @@ class ClipBridgeService : Service() {
                 clockMs = System::currentTimeMillis,
                 log = log,
                 onRemoteClipboardApply = { normalizedText, hash ->
-                    clipboardWriter.writeLiveText(normalizedText, hash)
+                    if (isCurrentCoordinator(created)) {
+                        clipboardWriter.writeLiveText(normalizedText, hash)
+                    }
                 },
                 onTooLargeSkipped = { message ->
-                    notificationHelper.showSkippedTooLargeNotification(message)
+                    if (isCurrentCoordinator(created)) {
+                        notificationHelper.showSkippedTooLargeNotification(message)
+                    }
                 },
                 onStatusChanged = { status, detail ->
-                    updateUiStateAndNotify {
-                        it.copy(
-                            connectionStatus = status,
-                            statusDetail = detail,
-                            isPaused = status == ConnectionStatus.Paused || securePrefs.isPaused
-                        )
+                    if (isCurrentCoordinator(created)) {
+                        updateUiStateAndNotify {
+                            it.copy(
+                                connectionStatus = status,
+                                statusDetail = detail,
+                                isPaused = status == ConnectionStatus.Paused || securePrefs.isPaused
+                            )
+                        }
                     }
                 },
                 initialPaused = paused
             )
         }
         synchronized(coordinatorGate) {
+            previous = coordinator
             coordinator = created
         }
+        previous?.detach()
+    }
+
+    private fun isCurrentCoordinator(candidate: AndroidSyncCoordinator?): Boolean {
+        if (candidate == null || isDestroying.get()) {
+            return false
+        }
+        return synchronized(coordinatorGate) { coordinator === candidate }
     }
 
     private suspend fun runConnectionLoop() {
@@ -510,7 +545,19 @@ class ClipBridgeService : Service() {
                     AndroidSyncCoordinator.DETAIL_TAILSCALE_OFF
                 )
                 backoffIndex = 0
-                waitForWakeupOrDelay(ProtocolConstants.RECONNECT_BACKOFF_MS.first())
+                // 30 s safety net; NetworkCallback wakes reconnectSignal immediately when Tailscale comes up.
+                waitForWakeupOrDelay(ProtocolConstants.RECONNECT_BACKOFF_MS.last())
+                continue
+            }
+
+            if (!isAllowedDialHost(payload.host)) {
+                log.warn("Refusing cleartext ws:// dial to non-Tailscale host '${payload.host}'.")
+                activeCoordinator.setConnectionStatus(
+                    ConnectionStatus.TailscaleOff,
+                    AndroidSyncCoordinator.DETAIL_TAILSCALE_OFF
+                )
+                backoffIndex = 0
+                waitForWakeupOrDelay(ProtocolConstants.RECONNECT_BACKOFF_MS.last())
                 continue
             }
 
@@ -549,6 +596,14 @@ class ClipBridgeService : Service() {
         payload: PairingPayload,
         activeCoordinator: AndroidSyncCoordinator
     ): Boolean {
+        if (!isAllowedDialHost(payload.host)) {
+            log.warn("Blocked cleartext ws:// connection to non-Tailscale host '${payload.host}'.")
+            activeCoordinator.setConnectionStatus(
+                ConnectionStatus.TailscaleOff,
+                AndroidSyncCoordinator.DETAIL_TAILSCALE_OFF
+            )
+            return false
+        }
         val url = "ws://${payload.host}:${payload.port}/ws"
         val request = try {
             Request.Builder().url(url).build()
@@ -567,12 +622,12 @@ class ClipBridgeService : Service() {
 
         val processorJob = serviceScope.launch {
             for (rawFrame in inboundQueue) {
-                if (isDestroying.get()) {
+                if (isDestroying.get() || !isCurrentCoordinator(activeCoordinator)) {
                     break
                 }
                 try {
                     activeCoordinator.handleIncomingMessage(rawFrame, sender)
-                    if (activeCoordinator.isAuthenticated) {
+                    if (isCurrentCoordinator(activeCoordinator) && activeCoordinator.isAuthenticated) {
                         authenticatedThisSession.set(true)
                     }
                 } catch (ex: ProtocolViolationException) {
@@ -737,6 +792,13 @@ class ClipBridgeService : Service() {
         const val EXTRA_TEXT = ClipBridgeIntentActions.EXTRA_TEXT
         const val EXTRA_ITEM_ID = "com.clipbridge.app.extra.ITEM_ID"
         const val EXTRA_IS_PINNED = "com.clipbridge.app.extra.IS_PINNED"
+
+        /**
+         * Permits cleartext `ws://` dialing exclusively to strict Tailscale IPv4 literals
+         * (`100.64.0.0/10`), preventing arbitrary cleartext internet connections.
+         */
+        fun isAllowedDialHost(host: String): Boolean =
+            TailscaleDetector.isTailscaleIpv4Literal(host)
 
         private const val NORMAL_CLOSE_CODE = 1000
         private const val CONNECT_TIMEOUT_SECONDS = 10L

@@ -22,7 +22,8 @@
     <application
         android:allowBackup="false"
         android:label="ClipBridge"
-        android:supportsRtl="true">
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="true">
 
         <!-- Shizuku binder provider (required for Shizuku.addBinderReceivedListenerSticky / bindUserService) -->
         <provider

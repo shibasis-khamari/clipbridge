@@ -8,8 +8,6 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import com.clipbridge.app.core.ConnectionStatus
-import com.clipbridge.app.core.ContentType
-import com.clipbridge.app.core.TextClassifier
 
 /**
  * Manages ClipBridge's silent persistent status notification channel and separate alert channel
@@ -92,19 +90,6 @@ class NotificationHelper(private val context: Context) {
      */
     fun showCopyFallbackNotification(text: String) {
         val token = CopyFallbackStore.stage(text)
-        val classified = TextClassifier.classify(text)
-        val body = if (classified.contentType == ContentType.OTP) {
-            "Tap Copy to place code on clipboard"
-        } else {
-            val singleLine = classified.normalizedText
-                .replace('\n', ' ')
-                .trim()
-            when {
-                singleLine.isEmpty() -> "Tap Copy to place text on clipboard"
-                singleLine.length <= 120 -> singleLine
-                else -> singleLine.take(119) + "…"
-            }
-        }
 
         val copyIntent = Intent(appContext, CopyFallbackActivity::class.java)
             .putExtra(CopyFallbackActivity.EXTRA_TOKEN, token)
@@ -120,10 +105,11 @@ class NotificationHelper(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        // Never echo clipboard text (may contain passwords/user IDs/OTPs) into notification content.
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ALERTS)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("Copy from Laptop")
-            .setContentText(body)
+            .setContentText("Tap Copy to place text on clipboard")
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .setContentIntent(copyPendingIntent)

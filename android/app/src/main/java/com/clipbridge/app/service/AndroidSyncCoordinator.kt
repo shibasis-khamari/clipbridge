@@ -54,6 +54,7 @@ class AndroidSyncCoordinator(
     private var latestSessionEpoch: Long = 0L
     private var catchUpCompleted: Boolean = false
     private var isPausedFlag: Boolean = initialPaused
+    private var isDetachedFlag: Boolean = false
     private var underlyingStatus: ConnectionStatus = ConnectionStatus.TailscaleOff
     private var underlyingDetail: String = DETAIL_TAILSCALE_OFF
 
@@ -75,7 +76,28 @@ class AndroidSyncCoordinator(
         get() = synchronized(stateGate) { isPausedFlag }
 
     val isAuthenticated: Boolean
-        get() = synchronized(stateGate) { activeSender != null }
+        get() = synchronized(stateGate) { !isDetachedFlag && activeSender != null }
+
+    val isDetached: Boolean
+        get() = synchronized(stateGate) { isDetachedFlag }
+
+    /**
+     * Permanently detaches this coordinator (e.g., after re-pairing), preventing any further
+     * callbacks, outbound sends, or inbound frame handling from stale draining sessions.
+     */
+    fun detach() {
+        synchronized(stateGate) {
+            isDetachedFlag = true
+            connectingSender = null
+            activeSender = null
+            connectedPeerDeviceId = null
+            awaitingChallenge = false
+            awaitingHelloAck = false
+            pendingChallengeNonce = null
+            catchUpCompleted = false
+            latestSessionEpoch++
+        }
+    }
 
     /**
      * Updates pause state, emitting `Paused` when paused or restoring the underlying transport
@@ -83,7 +105,7 @@ class AndroidSyncCoordinator(
      */
     fun setPaused(paused: Boolean) {
         val emit: Pair<ConnectionStatus, String>? = synchronized(stateGate) {
-            if (isPausedFlag == paused) {
+            if (isDetachedFlag || isPausedFlag == paused) {
                 null
             } else {
                 isPausedFlag = paused
@@ -94,7 +116,7 @@ class AndroidSyncCoordinator(
                 }
             }
         }
-        if (emit != null) {
+        if (emit != null && !isDetached) {
             log.info(if (paused) "Sync paused by user." else "Sync resumed by user.")
             onStatusChanged(emit.first, emit.second)
         }
@@ -106,7 +128,9 @@ class AndroidSyncCoordinator(
     fun setConnectionStatus(status: ConnectionStatus, detail: String) {
         val shouldEmit: Boolean
         synchronized(stateGate) {
-            if (status == ConnectionStatus.Paused) {
+            if (isDetachedFlag) {
+                shouldEmit = false
+            } else if (status == ConnectionStatus.Paused) {
                 isPausedFlag = true
                 shouldEmit = true
             } else {
@@ -115,7 +139,7 @@ class AndroidSyncCoordinator(
                 shouldEmit = !isPausedFlag
             }
         }
-        if (shouldEmit) {
+        if (shouldEmit && !isDetached) {
             onStatusChanged(status, detail)
         }
     }
@@ -125,6 +149,9 @@ class AndroidSyncCoordinator(
      */
     fun onSessionOpened(sender: (String) -> Boolean): Long {
         synchronized(stateGate) {
+            if (isDetachedFlag) {
+                return -1L
+            }
             val epoch = ++latestSessionEpoch
             connectingSender = sender
             activeSender = null
@@ -144,23 +171,27 @@ class AndroidSyncCoordinator(
     fun onSessionClosed(sender: (String) -> Boolean, fallbackStatus: ConnectionStatus, detail: String) {
         val shouldEmit: Boolean
         synchronized(stateGate) {
-            val matches = (connectingSender === sender) || (activeSender === sender)
-            if (matches) {
-                connectingSender = null
-                activeSender = null
-                connectedPeerDeviceId = null
-                awaitingChallenge = false
-                awaitingHelloAck = false
-                pendingChallengeNonce = null
-                catchUpCompleted = false
-                underlyingStatus = fallbackStatus
-                underlyingDetail = detail
-                shouldEmit = !isPausedFlag
-            } else {
+            if (isDetachedFlag) {
                 shouldEmit = false
+            } else {
+                val matches = (connectingSender === sender) || (activeSender === sender)
+                if (matches) {
+                    connectingSender = null
+                    activeSender = null
+                    connectedPeerDeviceId = null
+                    awaitingChallenge = false
+                    awaitingHelloAck = false
+                    pendingChallengeNonce = null
+                    catchUpCompleted = false
+                    underlyingStatus = fallbackStatus
+                    underlyingDetail = detail
+                    shouldEmit = !isPausedFlag
+                } else {
+                    shouldEmit = false
+                }
             }
         }
-        if (shouldEmit) {
+        if (shouldEmit && !isDetached) {
             onStatusChanged(fallbackStatus, detail)
         }
     }
@@ -170,9 +201,15 @@ class AndroidSyncCoordinator(
      * Throws [ProtocolViolationException] (`4002`/`4003`/`4004`) when the frame violates v1 rules.
      */
     fun handleIncomingMessage(rawJson: String, sender: (String) -> Boolean) {
+        if (isDetached) {
+            return
+        }
         val message = SyncProtocol.decode(rawJson)
 
         val currentState = synchronized(stateGate) {
+            if (isDetachedFlag) {
+                return
+            }
             Triple(awaitingChallenge, awaitingHelloAck, connectingSender === sender || activeSender === sender)
         }
         val isAwaitingChallenge = currentState.first
@@ -239,7 +276,7 @@ class AndroidSyncCoordinator(
      * OTPs are pushed live with `seq = null, persist_in_history = false` and never persisted.
      */
     fun handleLocalClipboardText(rawText: String, forcePushFromHistory: Boolean = false) {
-        if (isPaused) {
+        if (isDetached || isPaused) {
             return
         }
 
@@ -248,7 +285,9 @@ class AndroidSyncCoordinator(
             com.clipbridge.app.core.ClassifyResultKind.IGNORE -> return
             com.clipbridge.app.core.ClassifyResultKind.TOO_LARGE -> {
                 log.warn("Skipped clipboard item exceeding ${TextClassifier.MAX_BYTES} UTF-8 bytes.")
-                onTooLargeSkipped(NOTICE_TOO_LARGE_TEXT)
+                if (!isDetached) {
+                    onTooLargeSkipped(NOTICE_TOO_LARGE_TEXT)
+                }
                 return
             }
             com.clipbridge.app.core.ClassifyResultKind.ACCEPT -> Unit
@@ -321,14 +360,16 @@ class AndroidSyncCoordinator(
      * Records the metadata cursor only if `sender(json)` returns `true`.
      */
     fun pinItem(id: String, pinned: Boolean): Boolean {
-        if (id.isBlank()) {
+        if (isDetached || id.isBlank()) {
             return false
         }
         val nowMs = clockMs()
         if (!historyRepository.setPinned(id, pinned, nowMs)) {
             return false
         }
-        onHistoryChanged()
+        if (!isDetached) {
+            onHistoryChanged()
+        }
         val json = SyncProtocol.encode(
             SyncMessage.ItemPin(
                 id = id,
@@ -354,14 +395,16 @@ class AndroidSyncCoordinator(
      * Records the metadata cursor only if `sender(json)` returns `true`.
      */
     fun deleteItem(id: String): Boolean {
-        if (id.isBlank()) {
+        if (isDetached || id.isBlank()) {
             return false
         }
         val nowMs = clockMs()
         if (!historyRepository.deleteItem(id, nowMs)) {
             return false
         }
-        onHistoryChanged()
+        if (!isDetached) {
+            onHistoryChanged()
+        }
         val json = SyncProtocol.encode(
             SyncMessage.ItemDelete(
                 id = id,
@@ -386,9 +429,14 @@ class AndroidSyncCoordinator(
      * and sends `clear_unpinned` if connected.
      */
     fun clearUnpinned() {
+        if (isDetached) {
+            return
+        }
         val nowMs = clockMs()
         historyRepository.applyClearUnpinned(nowMs, localDeviceId)
-        onHistoryChanged()
+        if (!isDetached) {
+            onHistoryChanged()
+        }
         val json = SyncProtocol.encode(
             SyncMessage.ClearUnpinned(
                 clearedBeforeMs = nowMs,
@@ -475,7 +523,7 @@ class AndroidSyncCoordinator(
             shouldEmitConnected = !isPausedFlag
         }
 
-        if (shouldEmitConnected) {
+        if (shouldEmitConnected && !isDetached) {
             onStatusChanged(ConnectionStatus.Connected, DETAIL_CONNECTED)
         }
 
@@ -541,7 +589,7 @@ class AndroidSyncCoordinator(
 
         // Defense in depth: OTPs are never persisted and never emit persistence acks.
         if (contentType == ContentType.OTP || !msg.persistInHistory) {
-            if (!isPaused) {
+            if (!isDetached && !isPaused) {
                 onRemoteClipboardApply(normalized, hash)
             }
             return
@@ -583,13 +631,13 @@ class AndroidSyncCoordinator(
                 seenInRecentRing ||
                 (result.deduplicated && seq <= prevAckedSeq)
 
-        if (result.inserted || (result.deduplicated && !isExactReplay)) {
+        if (!isDetached && (result.inserted || (result.deduplicated && !isExactReplay))) {
             onHistoryChanged()
         }
 
         // Apply clipboard write (and echo suppression in ClipboardWriter) BEFORE advancing cursor and sending ack
         // (matching commit 91e6423 ordering).
-        if (!isPaused && !isExactReplay && !result.skippedByWatermark) {
+        if (!isDetached && !isPaused && !isExactReplay && !result.skippedByWatermark) {
             onRemoteClipboardApply(normalized, hash)
         }
 
@@ -671,7 +719,7 @@ class AndroidSyncCoordinator(
             }
         }
 
-        if (anyChanged) {
+        if (anyChanged && !isDetached) {
             onHistoryChanged()
         }
 
@@ -689,20 +737,22 @@ class AndroidSyncCoordinator(
     }
 
     private fun handleItemPin(msg: SyncMessage.ItemPin) {
-        if (historyRepository.setPinned(msg.id, msg.isPinned, msg.updatedAtMs)) {
+        if (historyRepository.setPinned(msg.id, msg.isPinned, msg.updatedAtMs) && !isDetached) {
             onHistoryChanged()
         }
     }
 
     private fun handleItemDelete(msg: SyncMessage.ItemDelete) {
-        if (historyRepository.deleteItem(msg.id, msg.deletedAtMs)) {
+        if (historyRepository.deleteItem(msg.id, msg.deletedAtMs) && !isDetached) {
             onHistoryChanged()
         }
     }
 
     private fun handleClearUnpinned(msg: SyncMessage.ClearUnpinned) {
         historyRepository.applyClearUnpinned(msg.clearedBeforeMs, msg.originDeviceId)
-        onHistoryChanged()
+        if (!isDetached) {
+            onHistoryChanged()
+        }
     }
 
     private fun buildCatchUpEntries(
@@ -926,7 +976,7 @@ class AndroidSyncCoordinator(
             item.deletedAtMs != localWatermark
 
     private fun isSessionEpochCurrent(epoch: Long): Boolean =
-        synchronized(stateGate) { latestSessionEpoch == epoch }
+        synchronized(stateGate) { !isDetachedFlag && latestSessionEpoch == epoch }
 
     private fun recordSentMetadataLocked(
         peerDeviceId: String,

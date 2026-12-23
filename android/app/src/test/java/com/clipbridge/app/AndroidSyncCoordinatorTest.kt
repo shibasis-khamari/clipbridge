@@ -564,6 +564,57 @@ class AndroidSyncCoordinatorTest {
         assertEquals(5, batches[1].items.size)
     }
 
+    @Test
+    fun detachedCoordinatorIgnoresEventsAndNeverFiresCallbacks() {
+        val sent = mutableListOf<String>()
+        val sender: (String) -> Boolean = { sent.add(it); true }
+        val applied = mutableListOf<String>()
+        val statuses = mutableListOf<Pair<ConnectionStatus, String>>()
+        val notices = mutableListOf<String>()
+
+        val coordinator = createCoordinator(
+            onRemoteClipboardApply = { text, _ -> applied.add(text) },
+            onTooLargeSkipped = { notices.add(it) },
+            onStatusChanged = { s, d -> statuses.add(s to d) }
+        )
+        completeHandshake(coordinator, sender)
+        sent.clear()
+        applied.clear()
+        statuses.clear()
+        notices.clear()
+
+        coordinator.detach()
+        assertTrue(coordinator.isDetached)
+        assertFalse(coordinator.isAuthenticated)
+
+        coordinator.setConnectionStatus(ConnectionStatus.TailscaleOff, "Tailscale off")
+        coordinator.setPaused(true)
+        coordinator.onSessionClosed(sender, ConnectionStatus.Reconnecting, "Laptop unreachable")
+        coordinator.handleLocalClipboardText("x".repeat(TextClassifier.MAX_BYTES + 1))
+        coordinator.handleLocalClipboardText("should not send")
+        coordinator.handleIncomingMessage(
+            SyncProtocol.encode(
+                SyncMessage.ClipPush(
+                    id = "after-detach",
+                    seq = 7L,
+                    originDeviceId = "laptop-1",
+                    contentType = "text",
+                    persistInHistory = true,
+                    text = "stale clip",
+                    contentHash = TextClassifier.computeHash("stale clip"),
+                    createdAtMs = nowMs + 100L
+                )
+            ),
+            sender
+        )
+
+        assertTrue(sent.isEmpty())
+        assertTrue(applied.isEmpty())
+        assertTrue(statuses.isEmpty())
+        assertTrue(notices.isEmpty())
+        assertTrue(repo.search("", HistoryFilter.ALL).isEmpty())
+    }
+
     private fun createCoordinator(
         echoSuppressor: EchoSuppressor = EchoSuppressor(clockMs = { nowMs }),
         onRemoteClipboardApply: (String, String) -> Unit = { _, _ -> },

@@ -1,8 +1,10 @@
 package com.clipbridge.app
 
 import android.app.Application
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import androidx.test.core.app.ApplicationProvider
 import com.clipbridge.app.core.ConnectionStatus
 import com.clipbridge.app.core.TextClassifier
@@ -36,6 +38,25 @@ class ServiceComponentsTest {
         assertFalse(TailscaleDetector.isTailscaleIpv4(byteArrayOf(100, 128.toByte(), 0, 0)))
         assertFalse(TailscaleDetector.isTailscaleIpv4(byteArrayOf(192.toByte(), 168.toByte(), 1, 1)))
         assertFalse(TailscaleDetector.isTailscaleIpv4(ByteArray(16)))
+
+        // Strict literal + cleartext dial host allowlist checks (no DNS lookup).
+        assertTrue(ClipBridgeService.isAllowedDialHost("100.64.0.1"))
+        assertTrue(ClipBridgeService.isAllowedDialHost("100.127.255.254"))
+        assertFalse(ClipBridgeService.isAllowedDialHost("100.63.255.255"))
+        assertFalse(ClipBridgeService.isAllowedDialHost("100.128.0.0"))
+        assertFalse(ClipBridgeService.isAllowedDialHost("192.168.1.10"))
+        assertFalse(ClipBridgeService.isAllowedDialHost("8.8.8.8"))
+        assertFalse(ClipBridgeService.isAllowedDialHost("0.0.0.0"))
+        assertFalse(ClipBridgeService.isAllowedDialHost("example.com"))
+        assertFalse(ClipBridgeService.isAllowedDialHost("100.064.0.1"))
+        assertFalse(ClipBridgeService.isAllowedDialHost(" 100.64.0.1"))
+        assertFalse(ClipBridgeService.isAllowedDialHost(""))
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        assertTrue(
+            "AndroidManifest must permit cleartext ws:// for Tailscale IPv4 dials",
+            (app.applicationInfo.flags and ApplicationInfo.FLAG_USES_CLEARTEXT_TRAFFIC) != 0
+        )
     }
 
     @Test
@@ -113,15 +134,28 @@ class ServiceComponentsTest {
         assertEquals("Pause", statusNotification.actions[0].title.toString())
         assertTrue(statusNotification.actions[0].actionIntent.isImmutable)
 
-        // Fallback notification stages OTP safely (masked body) and stores full 512 KiB out of Intent.
+        // Fallback notification never echoes OTPs OR non-OTP passwords/text into notification content.
         var hookHash: String? = null
         CopyFallbackStore.setBeforeWriteHook { hookHash = it }
         try {
             helper.showCopyFallbackNotification("482910")
-            val posted = shadowOf(nm).getNotification(NotificationHelper.NOTIFICATION_ID_COPY_FALLBACK)
-            assertNotNull(posted)
-            val textExtra = posted.extras.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString()
-            assertFalse("OTP code must not appear on lockscreen/notification preview", textExtra!!.contains("482910"))
+            val otpPosted = shadowOf(nm).getNotification(NotificationHelper.NOTIFICATION_ID_COPY_FALLBACK)
+            assertNotNull(otpPosted)
+            val otpTitle = otpPosted.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+            val otpText = otpPosted.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+            assertFalse("OTP code must not appear in notification title", otpTitle.contains("482910"))
+            assertFalse("OTP code must not appear in notification text", otpText.contains("482910"))
+
+            helper.showCopyFallbackNotification("MySecretP@ssw0rd!")
+            val pwdPosted = shadowOf(nm).getNotification(NotificationHelper.NOTIFICATION_ID_COPY_FALLBACK)
+            assertNotNull(pwdPosted)
+            val pwdTitle = pwdPosted.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+            val pwdText = pwdPosted.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+            assertEquals("Copy from Laptop", pwdTitle)
+            assertEquals("Tap Copy to place text on clipboard", pwdText)
+            assertFalse("Password must not appear in notification title", pwdTitle.contains("MySecretP@ssw0rd!"))
+            assertFalse("Password must not appear in notification text", pwdText.contains("MySecretP@ssw0rd!"))
+            assertEquals(Notification.VISIBILITY_PRIVATE, pwdPosted.visibility)
 
             val largeText = "z".repeat(TextClassifier.MAX_BYTES)
             val token = CopyFallbackStore.stage(largeText)
