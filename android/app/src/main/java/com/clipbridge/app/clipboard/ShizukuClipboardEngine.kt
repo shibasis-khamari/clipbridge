@@ -12,6 +12,7 @@ import com.clipbridge.app.core.ClassifyResultKind
 import com.clipbridge.app.core.DiagnosticLog
 import com.clipbridge.app.core.TextClassifier
 import rikka.shizuku.Shizuku
+import java.util.concurrent.Executors
 
 /**
  * Monitors clipboard changes in the background via a Shizuku UserService running with shell/root
@@ -21,14 +22,16 @@ class ShizukuClipboardEngine internal constructor(
     private val log: DiagnosticLog,
     private val gateway: ShizukuGateway,
     private val userIdProvider: () -> Int,
-    private val serviceWrapper: (IBinder) -> IClipboardUserService
+    private val serviceWrapper: (IBinder) -> IClipboardUserService,
+    private val callbackDispatcher: (Runnable) -> Unit
 ) : ClipboardCaptureEngine {
 
     constructor(context: Context, log: DiagnosticLog) : this(
         log = log,
         gateway = RealShizukuGateway(context.applicationContext),
         userIdProvider = { Process.myUid() / PER_USER_RANGE },
-        serviceWrapper = { binder -> IClipboardUserService.Stub.asInterface(binder) }
+        serviceWrapper = { binder -> IClipboardUserService.Stub.asInterface(binder) },
+        callbackDispatcher = defaultCallbackExecutor::execute
     )
 
     private val gate = Any()
@@ -73,43 +76,57 @@ class ShizukuClipboardEngine internal constructor(
     }
 
     private val clipCallback = object : IClipboardChangedCallback.Stub() {
-        override fun onTextChanged(text: String?) {
-            if (text == null) {
+        override fun onTextChanged(utf8Bytes: ByteArray?) {
+            if (utf8Bytes == null) {
                 return
             }
-            val callback = synchronized(gate) {
-                if (!started) null else onTextCaptured
-            } ?: return
+            // Dispatch quickly off the Binder pool thread so Shizuku UserService never blocks.
+            callbackDispatcher(Runnable {
+                val callback = synchronized(gate) {
+                    if (!started) null else onTextCaptured
+                } ?: return@Runnable
 
-            val classified = TextClassifier.classify(text)
-            when (classified.kind) {
-                ClassifyResultKind.IGNORE -> Unit
-                ClassifyResultKind.TOO_LARGE -> {
-                    log.warn("Ignored clipboard text exceeding ${TextClassifier.MAX_BYTES} bytes")
+                val text = String(utf8Bytes, Charsets.UTF_8)
+                val classified = TextClassifier.classify(text)
+                when (classified.kind) {
+                    ClassifyResultKind.IGNORE -> Unit
+                    ClassifyResultKind.TOO_LARGE -> {
+                        log.warn("Ignored clipboard text exceeding ${TextClassifier.MAX_BYTES} bytes")
+                    }
+                    ClassifyResultKind.ACCEPT -> callback(classified.normalizedText)
                 }
-                ClassifyResultKind.ACCEPT -> callback(classified.normalizedText)
-            }
+            })
+        }
+
+        override fun onNotice(code: String?, message: String?) {
+            val noticeCode = code.orEmpty()
+            val detail = message.orEmpty()
+            callbackDispatcher(Runnable {
+                log.warn("Shizuku clipboard notice [$noticeCode]: $detail")
+            })
         }
 
         override fun onError(message: String?) {
             val detail = message.orEmpty()
-            val isSecurity = detail.startsWith(ClipboardUserService.ERROR_PREFIX_SECURITY)
-            val statusMessage = if (isSecurity) STATUS_PERMISSION_NEEDED else STATUS_SHIZUKU_STOPPED
-            log.warn("Shizuku clipboard error: $detail")
-            val serviceToUnbind: IClipboardUserService?
-            val notify: (() -> Unit)?
-            synchronized(gate) {
-                if (!started) return
-                serviceToUnbind = userService
-                userService = null
-                isBinding = false
-                activeFlag = false
-                notify = prepareStatusLocked(false, statusMessage)
-            }
-            if (serviceToUnbind != null) {
-                safeStopAndUnbind(serviceToUnbind)
-            }
-            notify?.invoke()
+            callbackDispatcher(Runnable {
+                val isSecurity = detail.startsWith(ClipboardUserService.ERROR_PREFIX_SECURITY)
+                val statusMessage = if (isSecurity) STATUS_PERMISSION_NEEDED else STATUS_SHIZUKU_STOPPED
+                log.warn("Shizuku clipboard error: $detail")
+                val serviceToUnbind: IClipboardUserService?
+                val notify: (() -> Unit)?
+                synchronized(gate) {
+                    if (!started) return@Runnable
+                    serviceToUnbind = userService
+                    userService = null
+                    isBinding = false
+                    activeFlag = false
+                    notify = prepareStatusLocked(false, statusMessage)
+                }
+                if (serviceToUnbind != null) {
+                    safeStopAndUnbind(serviceToUnbind)
+                }
+                notify?.invoke()
+            })
         }
     }
 
@@ -146,33 +163,43 @@ class ShizukuClipboardEngine internal constructor(
             } catch (e: SecurityException) {
                 log.warn("Shizuku startListening SecurityException: ${e.message}")
                 val notify = clearServiceStateLockedAndPrepareStatus(false, STATUS_PERMISSION_NEEDED)
+                safeStopAndUnbind(proxy)
                 notify?.invoke()
                 return
             } catch (e: RemoteException) {
                 log.warn("Shizuku startListening RemoteException: ${e.message}")
                 val notify = clearServiceStateLockedAndPrepareStatus(false, STATUS_SHIZUKU_STOPPED)
+                safeStopAndUnbind(proxy)
                 notify?.invoke()
                 return
             } catch (t: Throwable) {
                 log.error("Shizuku startListening failed: ${t.message ?: t.javaClass.simpleName}")
                 val notify = clearServiceStateLockedAndPrepareStatus(false, STATUS_SHIZUKU_STOPPED)
+                safeStopAndUnbind(proxy)
                 notify?.invoke()
                 return
             }
 
+            val shouldUnbindFailedProxy: Boolean
             val notify = synchronized(gate) {
                 if (!started) {
+                    shouldUnbindFailedProxy = true
                     null
                 } else if (attached) {
+                    shouldUnbindFailedProxy = false
                     activeFlag = true
                     log.info("Shizuku clipboard listener attached")
                     prepareStatusLocked(true, STATUS_ACTIVE)
                 } else {
+                    shouldUnbindFailedProxy = true
                     activeFlag = false
                     userService = null
                     log.warn("Shizuku UserService failed to attach clipboard listener")
                     prepareStatusLocked(false, STATUS_SHIZUKU_STOPPED)
                 }
+            }
+            if (shouldUnbindFailedProxy) {
+                safeStopAndUnbind(proxy)
             }
             notify?.invoke()
         }
@@ -393,6 +420,10 @@ class ShizukuClipboardEngine internal constructor(
         const val STATUS_ACTIVE = "Shizuku active"
         const val STATUS_SHIZUKU_STOPPED = "Shizuku stopped"
         const val STATUS_PERMISSION_NEEDED = "Shizuku permission needed"
+
+        private val defaultCallbackExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "clipbridge-shizuku-cb").apply { isDaemon = true }
+        }
     }
 }
 

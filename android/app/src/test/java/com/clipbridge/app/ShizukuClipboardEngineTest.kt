@@ -6,6 +6,9 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.IBinder
+import android.os.RemoteException
+import android.os.TransactionTooLargeException
+import com.clipbridge.app.clipboard.ClipboardBinderBridge
 import com.clipbridge.app.clipboard.ClipboardUserService
 import com.clipbridge.app.clipboard.IClipboardChangedCallback
 import com.clipbridge.app.clipboard.IClipboardUserService
@@ -39,7 +42,8 @@ class ShizukuClipboardEngineTest {
             log = log,
             gateway = gateway,
             userIdProvider = { 0 },
-            serviceWrapper = { fakeService }
+            serviceWrapper = { fakeService },
+            callbackDispatcher = { it.run() }
         )
 
         engine.start(
@@ -69,11 +73,11 @@ class ShizukuClipboardEngineTest {
         assertTrue(engine.isActive)
         assertEquals(true to ShizukuClipboardEngine.STATUS_ACTIVE, statuses.last())
 
-        // Captures normal text (normalized), OTP/passwords, skips blank, drops >512 KiB.
-        fakeService.callback!!.onTextChanged("hello\r\nworld")
-        fakeService.callback!!.onTextChanged("482910")
-        fakeService.callback!!.onTextChanged("   \n  ")
-        fakeService.callback!!.onTextChanged("x".repeat(TextClassifier.MAX_BYTES + 10))
+        // Captures normal UTF-8 text (normalized), OTP/passwords, skips blank, drops >512 KiB.
+        fakeService.callback!!.onTextChanged("hello\r\nworld".toByteArray(Charsets.UTF_8))
+        fakeService.callback!!.onTextChanged("482910".toByteArray(Charsets.UTF_8))
+        fakeService.callback!!.onTextChanged("   \n  ".toByteArray(Charsets.UTF_8))
+        fakeService.callback!!.onTextChanged("x".repeat(TextClassifier.MAX_BYTES + 10).toByteArray(Charsets.UTF_8))
         assertEquals(listOf("hello\nworld", "482910"), captured)
         assertTrue(log.getRecentLines().any { it.contains("exceeding") })
 
@@ -111,7 +115,8 @@ class ShizukuClipboardEngineTest {
             log = DiagnosticLog(),
             gateway = gateway,
             userIdProvider = { 0 },
-            serviceWrapper = { fakeService }
+            serviceWrapper = { fakeService },
+            callbackDispatcher = { it.run() }
         )
 
         engine.start(
@@ -134,25 +139,152 @@ class ShizukuClipboardEngineTest {
     }
 
     @Test
-    fun reflectiveClipboardBridgeMatchesAndroid16OverloadAndFallsBackPackageForRoot() {
-        val fakeStub = FakeAndroid16ClipboardStub(rejectedPackage = "android")
+    fun startListeningFailurePathsAlwaysUnbindUserService() {
+        val scenarios = listOf(
+            "returnsFalse" to FakeClipboardUserService(startResult = false),
+            "throwsSecurity" to FakeClipboardUserService(startError = SecurityException("denied")),
+            "throwsRemote" to FakeClipboardUserService(startError = RemoteException("dead")),
+            "throwsRuntime" to FakeClipboardUserService(startError = IllegalStateException("boom"))
+        )
+
+        for ((label, fakeService) in scenarios) {
+            val gateway = FakeShizukuGateway(alive = true, permission = PackageManager.PERMISSION_GRANTED)
+            val engine = ShizukuClipboardEngine(
+                log = DiagnosticLog(),
+                gateway = gateway,
+                userIdProvider = { 0 },
+                serviceWrapper = { fakeService },
+                callbackDispatcher = { it.run() }
+            )
+
+            engine.start(onTextCaptured = {}, onStatusChanged = { _, _ -> })
+            gateway.connectService(Binder())
+
+            assertFalse("[$label] engine must be inactive", engine.isActive)
+            assertEquals("[$label] stopListening must be called", 1, fakeService.stopListeningCalls)
+            assertEquals("[$label] failed UserService must be unbound", 1, gateway.unbindCount)
+        }
+    }
+
+    @Test
+    fun oversizedTextAndTransactionTooLargeAreNonFatalAndKeepListenerActive() {
+        val gateway = FakeShizukuGateway(alive = true, permission = PackageManager.PERMISSION_GRANTED)
+        val fakeService = FakeClipboardUserService()
+        val log = DiagnosticLog()
+        val captured = mutableListOf<String>()
+
+        val engine = ShizukuClipboardEngine(
+            log = log,
+            gateway = gateway,
+            userIdProvider = { 0 },
+            serviceWrapper = { fakeService },
+            callbackDispatcher = { it.run() }
+        )
+
+        engine.start(onTextCaptured = { captured.add(it) }, onStatusChanged = { _, _ -> })
+        gateway.connectService(Binder())
+        assertTrue(engine.isActive)
+
+        // 1. Oversized text (> 524,288 UTF-8 bytes) emits non-fatal notice, never hits onTextChanged or unbind.
+        var textCalls = 0
+        var errorCalls = 0
+        val notices = mutableListOf<Pair<String, String>>()
+        val spyCallback = object : IClipboardChangedCallback.Stub() {
+            override fun onTextChanged(utf8Bytes: ByteArray?) {
+                textCalls++
+                fakeService.callback!!.onTextChanged(utf8Bytes)
+            }
+
+            override fun onNotice(code: String?, message: String?) {
+                notices.add(code.orEmpty() to message.orEmpty())
+                fakeService.callback!!.onNotice(code, message)
+            }
+
+            override fun onError(message: String?) {
+                errorCalls++
+                fakeService.callback!!.onError(message)
+            }
+        }
+
+        val oversized = "a".repeat(TextClassifier.MAX_BYTES + 1)
+        ClipboardUserService.dispatchClipText(oversized, spyCallback)
+        assertEquals(0, textCalls)
+        assertEquals(0, errorCalls)
+        assertEquals(1, notices.size)
+        assertEquals(ClipboardUserService.NOTICE_TOO_LARGE, notices[0].first)
+        assertTrue(engine.isActive)
+        assertEquals(0, gateway.unbindCount)
+
+        // 2. Simulated TransactionTooLargeException during callback.onTextChanged is non-fatal.
+        val txThrowingCallback = object : IClipboardChangedCallback.Stub() {
+            override fun onTextChanged(utf8Bytes: ByteArray?) {
+                throw TransactionTooLargeException("simulated ipc overflow")
+            }
+
+            override fun onNotice(code: String?, message: String?) {
+                notices.add(code.orEmpty() to message.orEmpty())
+                fakeService.callback!!.onNotice(code, message)
+            }
+
+            override fun onError(message: String?) {
+                errorCalls++
+                fakeService.callback!!.onError(message)
+            }
+        }
+
+        ClipboardUserService.dispatchClipText("valid clip", txThrowingCallback)
+        assertEquals(0, errorCalls)
+        assertEquals(2, notices.size)
+        assertEquals(ClipboardUserService.NOTICE_TOO_LARGE, notices[1].first)
+        assertTrue(engine.isActive)
+        assertEquals(0, gateway.unbindCount)
+
+        // 3. Simulated TransactionTooLargeException while reading getPrimaryClip is non-fatal.
+        val throwingBridge = object : ClipboardBinderBridge {
+            override fun addPrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int) = Unit
+            override fun removePrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int) = Unit
+            override fun getPrimaryClip(userId: Int, deviceId: Int): ClipData? {
+                throw TransactionTooLargeException("read overflow")
+            }
+        }
+        ClipboardUserService.processClipChange(throwingBridge, spyCallback, userId = 0, deviceId = 0, context = null)
+        assertEquals(0, errorCalls)
+        assertEquals(3, notices.size)
+        assertEquals(ClipboardUserService.NOTICE_TOO_LARGE, notices[2].first)
+        assertTrue(engine.isActive)
+        assertEquals(0, gateway.unbindCount)
+
+        // 4. Subsequent normal clip (including full 512 KiB UTF-8) still flows cleanly.
+        val maxValid = "z".repeat(TextClassifier.MAX_BYTES)
+        ClipboardUserService.dispatchClipText(maxValid, spyCallback)
+        assertEquals(1, textCalls)
+        assertEquals(listOf(maxValid), captured)
+        assertTrue(engine.isActive)
+        assertEquals(0, gateway.unbindCount)
+        assertTrue(log.getRecentLines().any { it.contains(ClipboardUserService.NOTICE_TOO_LARGE) })
+    }
+
+    @Test
+    fun reflectiveClipboardBridgeInvokesPublicInterfaceOverPrivateProxyWithoutIllegalAccess() {
+        val privateProxy = PrivateClipboardProxyFactory.create(rejectedPackage = "android")
         val bridge = ReflectiveClipboardBridge(
-            clipboardProxy = fakeStub,
+            clipboardProxy = privateProxy,
+            interfaceClass = FakeAndroid16Clipboard::class.java,
             preferredPackages = listOf("android", "com.android.shell"),
             listenerClass = DummyListener::class.java
         )
         val listener = DummyListener()
 
         bridge.addPrimaryClipChangedListener(listener, userId = 0, deviceId = 0)
-        assertEquals("com.android.shell", fakeStub.lastAddedPackage)
-        assertEquals(0, fakeStub.lastDeviceId)
+        assertEquals("com.android.shell", privateProxy.lastAddedPackage)
+        assertEquals(0, privateProxy.lastDeviceId)
 
         val clip = bridge.getPrimaryClip(userId = 0, deviceId = 0)
         assertEquals("secret-clip", clip?.getItemAt(0)?.text?.toString())
-        assertEquals("com.android.shell", fakeStub.lastGetPackage)
+        assertEquals("com.android.shell", privateProxy.lastGetPackage)
 
         bridge.removePrimaryClipChangedListener(listener, userId = 0, deviceId = 0)
-        assertEquals(1, fakeStub.removeCalls)
+        assertEquals(1, privateProxy.removeCalls)
     }
 
     @Test
@@ -234,7 +366,10 @@ class ShizukuClipboardEngineTest {
         }
     }
 
-    private class FakeClipboardUserService : IClipboardUserService.Stub() {
+    private class FakeClipboardUserService(
+        private val startResult: Boolean = true,
+        private val startError: Throwable? = null
+    ) : IClipboardUserService.Stub() {
         var callback: IClipboardChangedCallback? = null
         var stopListeningCalls = 0
 
@@ -243,8 +378,9 @@ class ShizukuClipboardEngineTest {
             userId: Int,
             deviceId: Int
         ): Boolean {
+            startError?.let { throw it }
             this.callback = callback
-            return true
+            return startResult
         }
 
         override fun stopListening() {
@@ -259,12 +395,11 @@ class ShizukuClipboardEngineTest {
 
     class DummyListener
 
-    @Suppress("unused")
-    class FakeAndroid16ClipboardStub(private val rejectedPackage: String) {
-        var lastAddedPackage: String? = null
-        var lastGetPackage: String? = null
-        var lastDeviceId: Int = -1
-        var removeCalls: Int = 0
+    interface FakeAndroid16Clipboard {
+        val lastAddedPackage: String?
+        val lastGetPackage: String?
+        val lastDeviceId: Int
+        val removeCalls: Int
 
         fun addPrimaryClipChangedListener(
             listener: DummyListener,
@@ -272,13 +407,7 @@ class ShizukuClipboardEngineTest {
             attributionTag: String?,
             userId: Int,
             deviceId: Int
-        ) {
-            if (callingPackage == rejectedPackage) {
-                throw SecurityException("Package $callingPackage does not match uid")
-            }
-            lastAddedPackage = callingPackage
-            lastDeviceId = deviceId
-        }
+        )
 
         fun removePrimaryClipChangedListener(
             listener: DummyListener,
@@ -286,18 +415,60 @@ class ShizukuClipboardEngineTest {
             attributionTag: String?,
             userId: Int,
             deviceId: Int
-        ) {
-            removeCalls++
-        }
+        )
 
         fun getPrimaryClip(
             callingPackage: String,
             attributionTag: String?,
             userId: Int,
             deviceId: Int
-        ): ClipData {
-            lastGetPackage = callingPackage
-            return ClipData.newPlainText("ClipBridge", "secret-clip")
+        ): ClipData
+    }
+
+    object PrivateClipboardProxyFactory {
+        fun create(rejectedPackage: String): FakeAndroid16Clipboard = PrivateProxy(rejectedPackage)
+
+        // Mirrors android.content.IClipboard$Stub$Proxy: private nested class implementing a public
+        // interface in a different package from ReflectiveClipboardBridge.
+        private class PrivateProxy(private val rejectedPackage: String) : FakeAndroid16Clipboard {
+            override var lastAddedPackage: String? = null
+            override var lastGetPackage: String? = null
+            override var lastDeviceId: Int = -1
+            override var removeCalls: Int = 0
+
+            override fun addPrimaryClipChangedListener(
+                listener: DummyListener,
+                callingPackage: String,
+                attributionTag: String?,
+                userId: Int,
+                deviceId: Int
+            ) {
+                if (callingPackage == rejectedPackage) {
+                    throw SecurityException("Package $callingPackage does not match uid")
+                }
+                lastAddedPackage = callingPackage
+                lastDeviceId = deviceId
+            }
+
+            override fun removePrimaryClipChangedListener(
+                listener: DummyListener,
+                callingPackage: String,
+                attributionTag: String?,
+                userId: Int,
+                deviceId: Int
+            ) {
+                removeCalls++
+            }
+
+            override fun getPrimaryClip(
+                callingPackage: String,
+                attributionTag: String?,
+                userId: Int,
+                deviceId: Int
+            ): ClipData {
+                lastGetPackage = callingPackage
+                return ClipData.newPlainText("ClipBridge", "secret-clip")
+            }
         }
     }
 }

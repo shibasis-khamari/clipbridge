@@ -1,8 +1,11 @@
 package com.clipbridge.app
 
+import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.clipbridge.app.clipboard.ClipboardWriter
@@ -54,10 +57,24 @@ class ClipboardWriterTest {
 
     @Test
     fun lockedWritesKeepOnlyLatestAndFlushOnUserPresentBroadcast() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val keyguard = context.getSystemService(android.app.KeyguardManager::class.java)
+        val baseContext = ApplicationProvider.getApplicationContext<Context>()
+        val recordedRegistrations = mutableListOf<Pair<String?, Int>>()
+        val context = object : ContextWrapper(baseContext) {
+            override fun getApplicationContext(): Context = this
+
+            override fun registerReceiver(
+                receiver: BroadcastReceiver?,
+                filter: IntentFilter?,
+                flags: Int
+            ): Intent? {
+                recordedRegistrations.add(filter?.getAction(0) to flags)
+                return super.registerReceiver(receiver, filter, flags)
+            }
+        }
+
+        val keyguard = baseContext.getSystemService(android.app.KeyguardManager::class.java)
         val shadowKeyguard = shadowOf(keyguard)
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
+        val clipboard = baseContext.getSystemService(ClipboardManager::class.java)
 
         var nowMs = 10_000L
         val suppressor = EchoSuppressor(clockMs = { nowMs }, suppressWindowMs = 2_000L)
@@ -77,6 +94,12 @@ class ClipboardWriterTest {
             writer.writeLiveText("old text", hashOld)
             writer.writeLiveText("latest text", hashNew)
 
+            // ACTION_USER_PRESENT is emitted by android.uid.systemui, so receiver must be EXPORTED.
+            assertEquals(
+                listOf(Intent.ACTION_USER_PRESENT to Context.RECEIVER_EXPORTED),
+                recordedRegistrations
+            )
+
             // Suppression window must NOT start while locked; otherwise it could expire before unlock.
             assertFalse(suppressor.shouldIgnoreLocalChange(hashNew))
             assertTrue(fallbacks.isEmpty())
@@ -84,7 +107,7 @@ class ClipboardWriterTest {
             // Simulate 30 seconds passing while locked before user unlocks phone.
             nowMs += 30_000L
             shadowKeyguard.setKeyguardLocked(false)
-            context.sendBroadcast(Intent(Intent.ACTION_USER_PRESENT).setPackage(context.packageName))
+            baseContext.sendBroadcast(Intent(Intent.ACTION_USER_PRESENT).setPackage(baseContext.packageName))
             shadowOf(Looper.getMainLooper()).idle()
 
             assertEquals("latest text", clipboard.primaryClip?.getItemAt(0)?.text?.toString())

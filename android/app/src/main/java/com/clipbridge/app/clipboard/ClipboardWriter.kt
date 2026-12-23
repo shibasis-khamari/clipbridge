@@ -291,7 +291,10 @@ class ClipboardWriter internal constructor(
                 appContext.registerReceiver(
                     created,
                     IntentFilter(Intent.ACTION_USER_PRESENT),
-                    Context.RECEIVER_NOT_EXPORTED
+                    // ACTION_USER_PRESENT is a protected system broadcast emitted by
+                    // android.uid.systemui's KeyguardViewMediator (not SYSTEM_UID = 1000),
+                    // so RECEIVER_NOT_EXPORTED can silently drop unlock events on Android 14-16.
+                    Context.RECEIVER_EXPORTED
                 )
             }
 

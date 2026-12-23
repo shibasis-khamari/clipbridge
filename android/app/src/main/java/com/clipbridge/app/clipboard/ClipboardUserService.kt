@@ -6,7 +6,9 @@ import android.content.IOnPrimaryClipChangedListener
 import android.os.IBinder
 import android.os.Process
 import android.os.RemoteException
+import android.os.TransactionTooLargeException
 import androidx.annotation.Keep
+import com.clipbridge.app.core.TextClassifier
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import kotlin.system.exitProcess
@@ -14,16 +16,16 @@ import kotlin.system.exitProcess
 /**
  * Runs inside a Shizuku UserService process (shell uid 2000 or root uid 0).
  *
- * Uses the device's own bootclasspath `android.content.IClipboard$Stub` via reflection instead
- * of bundling a custom `IClipboard.aidl`, avoiding transaction-code mismatches across Android
- * 14/15/16 and OEM builds while still matching `(callingPackage, attributionTag, userId, deviceId)`.
+ * Uses the device's own bootclasspath `android.content.IClipboard` public interface via reflection
+ * instead of bundling a custom `IClipboard.aidl`, avoiding transaction-code mismatches across
+ * Android 14/15/16 and OEM builds while matching `(callingPackage, attributionTag, userId, deviceId)`.
  */
 @Keep
 class ClipboardUserService : IClipboardUserService.Stub {
     private val context: Context?
     private val gate = Any()
 
-    private var clipboardBridge: ReflectiveClipboardBridge? = null
+    private var clipboardBridge: ClipboardBinderBridge? = null
     private var activeCallback: IClipboardChangedCallback? = null
     private var callbackDeathRecipient: IBinder.DeathRecipient? = null
     private var activeListener: IOnPrimaryClipChangedListener.Stub? = null
@@ -93,7 +95,7 @@ class ClipboardUserService : IClipboardUserService.Stub {
     }
 
     override fun stopListening() {
-        val bridge: ReflectiveClipboardBridge?
+        val bridge: ClipboardBinderBridge?
         val listener: IOnPrimaryClipChangedListener.Stub?
         val callback: IClipboardChangedCallback?
         val deathRecipient: IBinder.DeathRecipient?
@@ -148,7 +150,7 @@ class ClipboardUserService : IClipboardUserService.Stub {
     }
 
     private fun handleClipChanged() {
-        val bridge: ReflectiveClipboardBridge
+        val bridge: ClipboardBinderBridge
         val callback: IClipboardChangedCallback
         val userId: Int
         val deviceId: Int
@@ -160,17 +162,7 @@ class ClipboardUserService : IClipboardUserService.Stub {
             deviceId = activeDeviceId
         }
 
-        try {
-            // Do NOT skip ClipDescription.EXTRA_IS_SENSITIVE (allowed per spec).
-            val clip = bridge.getPrimaryClip(userId, deviceId)
-            val text = extractPlainText(clip, context)
-            if (!text.isNullOrEmpty()) {
-                callback.onTextChanged(text)
-            }
-        } catch (t: Throwable) {
-            val cause = unwrapThrowable(t)
-            notifyError(callback, cause.message ?: cause.javaClass.simpleName, isSecurity = cause is SecurityException)
-        }
+        processClipChange(bridge, callback, userId, deviceId, context, onFatalCallbackDead = ::stopListening)
     }
 
     private fun notifyError(callback: IClipboardChangedCallback, message: String, isSecurity: Boolean) {
@@ -186,6 +178,97 @@ class ClipboardUserService : IClipboardUserService.Stub {
         const val DEFAULT_DEVICE_ID = 0
         const val ERROR_PREFIX_SECURITY = "SECURITY:"
         const val ERROR_PREFIX_RUNTIME = "ERROR:"
+        const val NOTICE_TOO_LARGE = "TOO_LARGE"
+
+        internal fun processClipChange(
+            bridge: ClipboardBinderBridge,
+            callback: IClipboardChangedCallback,
+            userId: Int,
+            deviceId: Int,
+            context: Context?,
+            onFatalCallbackDead: () -> Unit = {}
+        ) {
+            try {
+                // Do NOT skip ClipDescription.EXTRA_IS_SENSITIVE (allowed per spec).
+                val clip = bridge.getPrimaryClip(userId, deviceId)
+                val rawText = extractPlainText(clip, context) ?: return
+                dispatchClipText(rawText, callback, onFatalCallbackDead)
+            } catch (_: TransactionTooLargeException) {
+                notifyNotice(
+                    callback,
+                    NOTICE_TOO_LARGE,
+                    "Clipboard clip exceeded Binder transaction limit while reading",
+                    onFatalCallbackDead
+                )
+            } catch (t: Throwable) {
+                val cause = unwrapThrowable(t)
+                if (cause is TransactionTooLargeException) {
+                    notifyNotice(
+                        callback,
+                        NOTICE_TOO_LARGE,
+                        "Clipboard clip exceeded Binder transaction limit while reading",
+                        onFatalCallbackDead
+                    )
+                    return
+                }
+                val prefix = if (cause is SecurityException) ERROR_PREFIX_SECURITY else ERROR_PREFIX_RUNTIME
+                try {
+                    callback.onError("$prefix${cause.message ?: cause.javaClass.simpleName}")
+                } catch (_: RemoteException) {
+                    onFatalCallbackDead()
+                }
+            }
+        }
+
+        internal fun dispatchClipText(
+            rawText: String,
+            callback: IClipboardChangedCallback,
+            onFatalCallbackDead: () -> Unit = {}
+        ) {
+            val normalized = TextClassifier.normalizeNewlines(rawText)
+            if (normalized.trim().isEmpty()) {
+                return
+            }
+
+            // Check UTF-8 byte length BEFORE crossing Binder to avoid TransactionTooLargeException.
+            val utf8Bytes = normalized.toByteArray(Charsets.UTF_8)
+            if (utf8Bytes.size > TextClassifier.MAX_BYTES) {
+                notifyNotice(
+                    callback,
+                    NOTICE_TOO_LARGE,
+                    "Ignored clipboard text exceeding ${TextClassifier.MAX_BYTES} bytes (${utf8Bytes.size} bytes)",
+                    onFatalCallbackDead
+                )
+                return
+            }
+
+            try {
+                callback.onTextChanged(utf8Bytes)
+            } catch (_: TransactionTooLargeException) {
+                // Non-fatal: keep listener alive even if Binder rejects the payload size.
+                notifyNotice(
+                    callback,
+                    NOTICE_TOO_LARGE,
+                    "Clipboard text exceeded Binder transaction limit (${utf8Bytes.size} bytes)",
+                    onFatalCallbackDead
+                )
+            } catch (_: RemoteException) {
+                onFatalCallbackDead()
+            }
+        }
+
+        private fun notifyNotice(
+            callback: IClipboardChangedCallback,
+            code: String,
+            message: String,
+            onFatalCallbackDead: () -> Unit
+        ) {
+            try {
+                callback.onNotice(code, message)
+            } catch (_: RemoteException) {
+                onFatalCallbackDead()
+            }
+        }
 
         internal fun extractPlainText(clip: ClipData?, context: Context?): String? {
             if (clip == null || clip.itemCount <= 0) {
@@ -220,14 +303,26 @@ class ClipboardUserService : IClipboardUserService.Stub {
     }
 }
 
+internal interface ClipboardBinderBridge {
+    fun addPrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int)
+    fun removePrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int)
+    fun getPrimaryClip(userId: Int, deviceId: Int): ClipData?
+}
+
 /**
  * Matches runtime `android.content.IClipboard` overloads across Android 12–16 (5/4/3/2-arg).
+ *
+ * IMPORTANT: Reflects on the public `interfaceClass` (`android.content.IClipboard`) rather than
+ * `clipboardProxy.javaClass` (`android.content.IClipboard$Stub$Proxy`), because `Proxy` is a
+ * private nested class and invoking its `Method` handles from another package throws
+ * `IllegalAccessException` on ART.
  */
 internal class ReflectiveClipboardBridge(
     private val clipboardProxy: Any,
+    private val interfaceClass: Class<*>,
     private val preferredPackages: List<String> = defaultPackagesForUid(Process.myUid()),
     private val listenerClass: Class<*> = IOnPrimaryClipChangedListener::class.java
-) {
+) : ClipboardBinderBridge {
     private val addCandidates: List<Overload> = resolveListenerOverloads("addPrimaryClipChangedListener")
     private val removeCandidates: List<Overload> = resolveListenerOverloads("removePrimaryClipChangedListener")
     private val getCandidates: List<Overload> = resolveGetPrimaryClipOverloads()
@@ -235,7 +330,7 @@ internal class ReflectiveClipboardBridge(
     @Volatile
     private var resolvedPackage: String? = null
 
-    fun addPrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int) {
+    override fun addPrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int) {
         if (addCandidates.isEmpty()) {
             throw NoSuchMethodException("No compatible IClipboard.addPrimaryClipChangedListener overload found")
         }
@@ -244,7 +339,7 @@ internal class ReflectiveClipboardBridge(
         }
     }
 
-    fun removePrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int) {
+    override fun removePrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int) {
         if (removeCandidates.isEmpty()) {
             return
         }
@@ -252,7 +347,7 @@ internal class ReflectiveClipboardBridge(
         removeCandidates.first().invokeListener(clipboardProxy, listener, pkg, userId, deviceId)
     }
 
-    fun getPrimaryClip(userId: Int, deviceId: Int): ClipData? {
+    override fun getPrimaryClip(userId: Int, deviceId: Int): ClipData? {
         if (getCandidates.isEmpty()) {
             throw NoSuchMethodException("No compatible IClipboard.getPrimaryClip overload found")
         }
@@ -291,7 +386,7 @@ internal class ReflectiveClipboardBridge(
     }
 
     private fun resolveListenerOverloads(methodName: String): List<Overload> {
-        val methods = clipboardProxy.javaClass.methods
+        val methods = interfaceClass.methods
         val str = String::class.java
         val intType = Int::class.javaPrimitiveType!!
         val specs = listOf(
@@ -308,7 +403,7 @@ internal class ReflectiveClipboardBridge(
     }
 
     private fun resolveGetPrimaryClipOverloads(): List<Overload> {
-        val methods = clipboardProxy.javaClass.methods
+        val methods = interfaceClass.methods
         val str = String::class.java
         val intType = Int::class.javaPrimitiveType!!
         val specs = listOf(
@@ -372,11 +467,15 @@ internal class ReflectiveClipboardBridge(
             val getService = serviceManager.getMethod("getService", String::class.java)
             val rawBinder = getService.invoke(null, "clipboard") as? IBinder
                 ?: throw IllegalStateException("System clipboard binder is unavailable")
+            val interfaceClass = Class.forName("android.content.IClipboard")
             val stubClass = Class.forName("android.content.IClipboard\$Stub")
             val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
             val proxy = asInterface.invoke(null, rawBinder)
                 ?: throw IllegalStateException("IClipboard.Stub.asInterface returned null")
-            return ReflectiveClipboardBridge(proxy)
+            return ReflectiveClipboardBridge(
+                clipboardProxy = proxy,
+                interfaceClass = interfaceClass
+            )
         }
     }
 }
