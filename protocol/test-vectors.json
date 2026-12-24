@@ -1,0 +1,213 @@
+{
+  "version": 1,
+  "max_utf8_bytes": 524288,
+  "normalize_newlines": [
+    {
+      "raw": "",
+      "normalized": ""
+    },
+    {
+      "raw": "hello",
+      "normalized": "hello"
+    },
+    {
+      "raw": "a\r\nb\rc\n",
+      "normalized": "a\nb\nc\n"
+    },
+    {
+      "raw": "line1\r\n🔥\r\nline2",
+      "normalized": "line1\n🔥\nline2"
+    },
+    {
+      "raw": "\r\r\n",
+      "normalized": "\n\n"
+    }
+  ],
+  "compute_hash": [
+    {
+      "raw": "",
+      "normalized": "",
+      "sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "raw": "hello",
+      "normalized": "hello",
+      "sha256_hex": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    },
+    {
+      "raw": "482910",
+      "normalized": "482910",
+      "sha256_hex": "41d59ff0ac9815d60d3565149806eb6415348b7aa45a04ac6b2ba7eb8cb879ae"
+    },
+    {
+      "raw": "line1\n🔥\nline2",
+      "normalized": "line1\n🔥\nline2",
+      "sha256_hex": "ecc694c2ea8bf2261f78eb4f88ba73cdda6bd2fd159bccd77e9d52e4d36863b9"
+    },
+    {
+      "raw": "line1\r\n🔥\r\nline2",
+      "normalized": "line1\n🔥\nline2",
+      "sha256_hex": "ecc694c2ea8bf2261f78eb4f88ba73cdda6bd2fd159bccd77e9d52e4d36863b9"
+    }
+  ],
+  "classify_content": [
+    {
+      "raw": "482910",
+      "expected_kind": "Accept",
+      "expected_content_type": "otp",
+      "persist_in_history": false,
+      "normalized_text": "482910",
+      "content_hash": "41d59ff0ac9815d60d3565149806eb6415348b7aa45a04ac6b2ba7eb8cb879ae"
+    },
+    {
+      "raw": "123 456",
+      "expected_kind": "Accept",
+      "expected_content_type": "otp",
+      "persist_in_history": false,
+      "normalized_text": "123 456",
+      "content_hash": "4981aa0a50d563040519e9032b5d74367b1d129e239a1ba82667a57333866494"
+    },
+    {
+      "raw": "123-456",
+      "expected_kind": "Accept",
+      "expected_content_type": "otp",
+      "persist_in_history": false,
+      "normalized_text": "123-456",
+      "content_hash": "83a417f0862b66106806c595a06735f885bb90dd6b0657cc2d8dcc51df5b9e63"
+    },
+    {
+      "raw": "1234",
+      "expected_kind": "Accept",
+      "expected_content_type": "otp",
+      "persist_in_history": false,
+      "normalized_text": "1234",
+      "content_hash": "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4"
+    },
+    {
+      "raw": "12345678",
+      "expected_kind": "Accept",
+      "expected_content_type": "otp",
+      "persist_in_history": false,
+      "normalized_text": "12345678",
+      "content_hash": "ef797c8118f02dfb649607dd5d3f8c7623048c9c063d532cc95c5ed7a898a64f"
+    },
+    {
+      "raw": "123",
+      "expected_kind": "Accept",
+      "expected_content_type": "text",
+      "persist_in_history": true,
+      "normalized_text": "123",
+      "content_hash": "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3"
+    },
+    {
+      "raw": "9876543210",
+      "expected_kind": "Accept",
+      "expected_content_type": "text",
+      "persist_in_history": true,
+      "normalized_text": "9876543210",
+      "content_hash": "7619ee8cea49187f309616e30ecf54be072259b43760f1f550a644945d5572f2"
+    },
+    {
+      "raw": "ab1234",
+      "expected_kind": "Accept",
+      "expected_content_type": "text",
+      "persist_in_history": true,
+      "normalized_text": "ab1234",
+      "content_hash": "f09a011d73b0715139f6967ac02f5e1f0453e4dcfc5a7f4f27dc9a2b380b2322"
+    },
+    {
+      "raw": "1234 56789",
+      "expected_kind": "Accept",
+      "expected_content_type": "text",
+      "persist_in_history": true,
+      "normalized_text": "1234 56789",
+      "content_hash": "8b6aa5833ecff145dd3920ab772dda1e57c286ce8d26c4888325210b261401ad"
+    },
+    {
+      "raw": "https://example.com/a?b=1",
+      "expected_kind": "Accept",
+      "expected_content_type": "url",
+      "persist_in_history": true,
+      "normalized_text": "https://example.com/a?b=1",
+      "content_hash": "6cb547ac73ee23b7a1582362e5f81431897f9046258084a8d4a071c5e54fb864"
+    },
+    {
+      "raw": "http://localhost:8080",
+      "expected_kind": "Accept",
+      "expected_content_type": "url",
+      "persist_in_history": true,
+      "normalized_text": "http://localhost:8080",
+      "content_hash": "a76d8c3e94eba61fc46b5cc05fc51e5f6df1d0f46d901d32e9c27bb251f155ae"
+    },
+    {
+      "raw": "check https://example.com",
+      "expected_kind": "Accept",
+      "expected_content_type": "text",
+      "persist_in_history": true,
+      "normalized_text": "check https://example.com",
+      "content_hash": "d6efc1492ff6a78145eeb9a1bd866fc720bb56b5c7890bad23850df192fba2af"
+    },
+    {
+      "raw": "   ",
+      "expected_kind": "Ignore",
+      "expected_content_type": null,
+      "persist_in_history": false,
+      "normalized_text": "   ",
+      "content_hash": "0aad7da77d2ed59c396c99a74e49f3a4524dcdbcb5163251b1433d640247aeb4"
+    },
+    {
+      "raw": "\r\n\t",
+      "expected_kind": "Ignore",
+      "expected_content_type": null,
+      "persist_in_history": false,
+      "normalized_text": "\n\t",
+      "content_hash": "e8822f532ae9349b2b5743c494efd216ed4e44f9ebc82a6b1cb54895a5b88433"
+    },
+    {
+      "raw": "line1\r\n🔥\r\nline2",
+      "expected_kind": "Accept",
+      "expected_content_type": "text",
+      "persist_in_history": true,
+      "normalized_text": "line1\n🔥\nline2",
+      "content_hash": "ecc694c2ea8bf2261f78eb4f88ba73cdda6bd2fd159bccd77e9d52e4d36863b9"
+    }
+  ],
+  "size_limit": [
+    {
+      "name": "ascii_exact_max",
+      "repeat_unit": "a",
+      "repeat_count": 524288,
+      "expected_utf8_bytes": 524288,
+      "expected_kind": "Accept"
+    },
+    {
+      "name": "ascii_over_by_one",
+      "repeat_unit": "a",
+      "repeat_count": 524289,
+      "expected_utf8_bytes": 524289,
+      "expected_kind": "TooLarge"
+    },
+    {
+      "name": "emoji_4byte_exact_max",
+      "repeat_unit": "🔥",
+      "repeat_count": 131072,
+      "expected_utf8_bytes": 524288,
+      "expected_kind": "Accept"
+    },
+    {
+      "name": "emoji_4byte_over_by_one",
+      "repeat_unit": "🔥",
+      "repeat_count": 131073,
+      "expected_utf8_bytes": 524292,
+      "expected_kind": "TooLarge"
+    }
+  ],
+  "hmac_proof": {
+    "secret_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    "device_id": "11111111-2222-3333-4444-555555555555",
+    "timestamp_ms": 1735000000100,
+    "nonce_base64": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+    "message": "11111111-2222-3333-4444-555555555555:1735000000100:ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+    "proof_hex": "93784ca915e86e0a7dee74759e061ab82117dfd553ab2cf63a9e89e359f23384"
+  }
+}

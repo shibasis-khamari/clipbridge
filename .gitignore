@@ -1,0 +1,51 @@
+# .NET / Windows
+bin/
+obj/
+*.user
+*.suo
+*.userprefs
+dist/
+publish/
+.vs/
+TestResults/
+*.rsuser
+
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+.idea/
+*.iml
+captures/
+.cxx/
+.navigation/
+output.json
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+
+# Superpowers / agent scratch
+.superpowers/
+
+# Databases & secrets
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.pfx
+*.p12
+*.jks
+*.keystore
+keystore.properties
+secrets.json
+.env
+.env.*
