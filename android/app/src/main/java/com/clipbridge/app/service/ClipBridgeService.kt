@@ -118,6 +118,8 @@ class ClipBridgeService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
     private var lastKnownNetwork: Network? = null
+    @Volatile
+    private var lastTailscaleIp: String? = null
 
     private val coordinatorGate = Any()
 
@@ -143,13 +145,20 @@ class ClipBridgeService : Service() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val tailscaleNow = TailscaleDetector.hasTailscaleInterface()
+            val currentTsIp = TailscaleDetector.getLocalTailscaleIpv4()
+            val tailscaleNow = currentTsIp != null
+            val previousTsIp = lastTailscaleIp
+            lastTailscaleIp = currentTsIp
             val networkChanged = lastKnownNetwork != null && lastKnownNetwork != network
+            val tsIpChanged = previousTsIp != null && currentTsIp != null && previousTsIp != currentTsIp
             lastKnownNetwork = network
             updateTailscaleState(tailscaleNow)
 
-            val shouldWake = networkChanged || tailscaleNow || coordinator?.isAuthenticated != true
-            if (shouldWake) {
+            if (networkChanged || tsIpChanged) {
+                log.info("Network route changed (tailscaleUp=$tailscaleNow); refreshing socket immediately")
+                closeActiveWebSocket(NORMAL_CLOSE_CODE, "Network route changed")
+                triggerReconnect()
+            } else if (tailscaleNow || coordinator?.isAuthenticated != true) {
                 log.info("Network available (tailscaleUp=$tailscaleNow); waking reconnect loop")
                 triggerReconnect()
             }
@@ -159,7 +168,9 @@ class ClipBridgeService : Service() {
             if (lastKnownNetwork == network) {
                 lastKnownNetwork = null
             }
-            val tailscaleNow = TailscaleDetector.hasTailscaleInterface()
+            val currentTsIp = TailscaleDetector.getLocalTailscaleIpv4()
+            val tailscaleNow = currentTsIp != null
+            lastTailscaleIp = currentTsIp
             updateTailscaleState(tailscaleNow)
             if (!tailscaleNow) {
                 log.info("Tailscale interface lost; closing active socket immediately")
@@ -173,11 +184,18 @@ class ClipBridgeService : Service() {
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val wasTailscaleUp = ClipBridgeStateHolder.state.value.tailscaleUp
-            val tailscaleNow = TailscaleDetector.hasTailscaleInterface()
+            val currentTsIp = TailscaleDetector.getLocalTailscaleIpv4()
+            val tailscaleNow = currentTsIp != null
+            val previousTsIp = lastTailscaleIp
+            lastTailscaleIp = currentTsIp
             updateTailscaleState(tailscaleNow)
             if (!tailscaleNow && wasTailscaleUp) {
                 log.info("Tailscale interface dropped; closing active socket immediately")
                 closeActiveWebSocket(NORMAL_CLOSE_CODE, "Tailscale interface dropped")
+                triggerReconnect()
+            } else if (previousTsIp != null && currentTsIp != null && previousTsIp != currentTsIp) {
+                log.info("Tailscale IP changed; refreshing socket immediately")
+                closeActiveWebSocket(NORMAL_CLOSE_CODE, "Tailscale IP changed")
                 triggerReconnect()
             } else if (tailscaleNow != wasTailscaleUp || coordinator?.isAuthenticated != true) {
                 log.info("Network capabilities changed (tailscaleUp=$tailscaleNow); waking reconnect loop")
@@ -219,7 +237,7 @@ class ClipBridgeService : Service() {
         )
 
         okHttpClient = OkHttpClient.Builder()
-            .pingInterval(ProtocolConstants.PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
+            .pingInterval(15_000L, TimeUnit.MILLISECONDS)
             .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(0L, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false)

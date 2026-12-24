@@ -11,9 +11,14 @@ object TailscaleDetector {
     /**
      * Returns true if any up, non-loopback interface currently holds a Tailscale IPv4 address.
      */
-    fun hasTailscaleInterface(): Boolean {
+    fun hasTailscaleInterface(): Boolean = getLocalTailscaleIpv4() != null
+
+    /**
+     * Returns the first active local Tailscale IPv4 address (`100.64.0.0/10`), or null if none is up.
+     */
+    fun getLocalTailscaleIpv4(): String? {
         return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return false
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
             while (interfaces.hasMoreElements()) {
                 val nif = interfaces.nextElement()
                 if (!nif.isUp || nif.isLoopback) {
@@ -23,13 +28,13 @@ object TailscaleDetector {
                 while (addresses.hasMoreElements()) {
                     val addr = addresses.nextElement()
                     if (addr is Inet4Address && isTailscaleIpv4(addr.address)) {
-                        return true
+                        return addr.hostAddress
                     }
                 }
             }
-            false
+            null
         } catch (_: Exception) {
-            false
+            null
         }
     }
 

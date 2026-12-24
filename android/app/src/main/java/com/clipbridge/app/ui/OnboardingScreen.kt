@@ -157,7 +157,7 @@ fun OnboardingScreen(
                 stepNumber = 1,
                 title = "Tailscale installed & active",
                 statusText = tailscaleStatusText,
-                hint = "Keep Tailscale connected on both phone and laptop.",
+                hint = "Keep Tailscale connected on both devices, and set Tailscale's App battery usage to Unrestricted so Android doesn't pause it.",
                 leadingIcon = Icons.Default.VpnLock,
                 statusKind = when {
                     checklist.tailscaleUp -> StepStatusKind.DONE

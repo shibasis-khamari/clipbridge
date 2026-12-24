@@ -153,6 +153,7 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onRequestMediaImages = { requestMediaImagesPermission() },
+                        onOpenTailscale = { openAppOrPlayStore(NotificationHelper.TAILSCALE_PACKAGE) },
                         resolveMediaFile = { mediaId -> viewModel.resolveMediaFile(mediaId) }
                     )
                 }

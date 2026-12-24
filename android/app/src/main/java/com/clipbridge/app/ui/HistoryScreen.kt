@@ -3,16 +3,22 @@ package com.clipbridge.app.ui
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,10 +33,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Laptop
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Pause
@@ -46,6 +54,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -67,15 +76,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.clipbridge.app.core.ClipItem
@@ -143,6 +155,7 @@ fun HistoryScreen(
     onLoadDiagnostics: () -> Unit,
     onToggleAutoSendScreenshots: (Boolean) -> Unit = {},
     onRequestMediaImages: () -> Unit = {},
+    onOpenTailscale: () -> Unit = {},
     resolveMediaFile: (String?) -> File? = { null }
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -150,15 +163,18 @@ fun HistoryScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
+    val darkTheme = isSystemInDarkTheme()
 
     val serviceState = uiState.serviceState
     val statusLabel = MainUiHelpers.formatConnectionStatusLabel(serviceState)
     val statusColor = when {
         serviceState.isPaused || serviceState.connectionStatus == ConnectionStatus.Paused ->
-            MaterialTheme.colorScheme.outline
-        serviceState.connectionStatus == ConnectionStatus.Connected -> Color(0xFF2E7D32)
-        serviceState.connectionStatus == ConnectionStatus.TailscaleOff -> MaterialTheme.colorScheme.error
-        else -> Color(0xFFED6C02)
+            Color(0xFF64748B)
+        serviceState.connectionStatus == ConnectionStatus.Connected ->
+            if (darkTheme) Color(0xFF34D399) else Color(0xFF16A34A)
+        serviceState.connectionStatus == ConnectionStatus.TailscaleOff ->
+            if (darkTheme) Color(0xFFF87171) else Color(0xFFDC2626)
+        else -> if (darkTheme) Color(0xFFFBBF24) else Color(0xFFD97706)
     }
 
     val shizukuActive = serviceState.shizukuActive
@@ -254,7 +270,7 @@ fun HistoryScreen(
         ) {
             // Compact status header
             Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                color = statusColor.copy(alpha = if (darkTheme) 0.16f else 0.10f),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -277,20 +293,21 @@ fun HistoryScreen(
                         Text(
                             text = statusLabel,
                             style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                     }
 
                     // Tappable Shizuku Active / Paused pill
                     val pillContainer = if (shizukuActive) {
-                        Color(0xFF2E7D32).copy(alpha = 0.14f)
+                        Color(0xFF16A34A).copy(alpha = if (darkTheme) 0.24f else 0.16f)
                     } else {
-                        Color(0xFFED6C02).copy(alpha = 0.16f)
+                        Color(0xFFEA580C).copy(alpha = if (darkTheme) 0.26f else 0.16f)
                     }
                     val pillContent = if (shizukuActive) {
-                        Color(0xFF2E7D32)
+                        if (darkTheme) Color(0xFF6EE7B7) else Color(0xFF15803D)
                     } else {
-                        Color(0xFFC65102)
+                        if (darkTheme) Color(0xFFFDBA74) else Color(0xFFC2410C)
                     }
                     Surface(
                         color = pillContainer,
@@ -307,6 +324,23 @@ fun HistoryScreen(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
+                }
+            }
+
+            if (serviceState.connectionStatus == ConnectionStatus.TailscaleOff && !serviceState.isPaused) {
+                Surface(
+                    color = Color(0xFFDC2626).copy(alpha = if (darkTheme) 0.22f else 0.12f),
+                    contentColor = if (darkTheme) Color(0xFFFCA5A5) else Color(0xFFB91C1C),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenTailscale)
+                ) {
+                    Text(
+                        text = "Tailscale disconnected — tap to open Tailscale & keep Battery Unrestricted",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
                 }
             }
 
@@ -369,24 +403,44 @@ fun HistoryScreen(
                         .weight(1f)
                         .horizontalScroll(rememberScrollState())
                 ) {
+                    val chipColorsAll = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = Color(0xFF4F46E5).copy(alpha = if (darkTheme) 0.34f else 0.16f),
+                        selectedLabelColor = if (darkTheme) Color(0xFFC7D2FE) else Color(0xFF3730A3)
+                    )
+                    val chipColorsLinks = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = Color(0xFF0284C7).copy(alpha = if (darkTheme) 0.34f else 0.16f),
+                        selectedLabelColor = if (darkTheme) Color(0xFFBAE6FD) else Color(0xFF0369A1)
+                    )
+                    val chipColorsImages = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = Color(0xFF7C3AED).copy(alpha = if (darkTheme) 0.34f else 0.16f),
+                        selectedLabelColor = if (darkTheme) Color(0xFFDDD6FE) else Color(0xFF6D28D9)
+                    )
+                    val chipColorsPinned = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = Color(0xFFD97706).copy(alpha = if (darkTheme) 0.34f else 0.16f),
+                        selectedLabelColor = if (darkTheme) Color(0xFFFDE68A) else Color(0xFFB45309)
+                    )
                     FilterChip(
                         selected = uiState.filter == HistoryFilter.ALL,
                         onClick = { onFilterSelected(HistoryFilter.ALL) },
+                        colors = chipColorsAll,
                         label = { Text("All") }
                     )
                     FilterChip(
                         selected = uiState.filter == HistoryFilter.LINKS,
                         onClick = { onFilterSelected(HistoryFilter.LINKS) },
+                        colors = chipColorsLinks,
                         label = { Text("Links") }
                     )
                     FilterChip(
                         selected = uiState.filter == HistoryFilter.IMAGES,
                         onClick = { onFilterSelected(HistoryFilter.IMAGES) },
+                        colors = chipColorsImages,
                         label = { Text("Images") }
                     )
                     FilterChip(
                         selected = uiState.filter == HistoryFilter.PINNED,
                         onClick = { onFilterSelected(HistoryFilter.PINNED) },
+                        colors = chipColorsPinned,
                         label = { Text("Pinned") }
                     )
                 }
@@ -438,15 +492,36 @@ fun HistoryScreen(
                         items = uiState.history,
                         key = { it.id }
                     ) { item ->
+                        val currentItem by rememberUpdatedState(item)
+                        val currentOnDelete by rememberUpdatedState(onDeleteItem)
                         val dismissState = rememberSwipeToDismissBoxState(
                             confirmValueChange = { value ->
                                 if (value == SwipeToDismissBoxValue.EndToStart) {
-                                    onDeleteItem(item)
+                                    currentOnDelete(currentItem)
                                     true
                                 } else {
                                     false
                                 }
-                            }
+                            },
+                            positionalThreshold = { totalDistance -> totalDistance * 0.40f }
+                        )
+
+                        val pastThreshold = dismissState.targetValue == SwipeToDismissBoxValue.EndToStart
+                        val bgColor by animateColorAsState(
+                            targetValue = if (pastThreshold) {
+                                Color(0xFFDC2626)
+                            } else {
+                                Color(0xFFEF4444).copy(alpha = if (darkTheme) 0.24f else 0.16f)
+                            },
+                            label = "swipeDeleteBg"
+                        )
+                        val contentTint by animateColorAsState(
+                            targetValue = if (pastThreshold) Color.White else Color(0xFFDC2626),
+                            label = "swipeDeleteContent"
+                        )
+                        val iconScale by animateFloatAsState(
+                            targetValue = if (pastThreshold) 1.15f else 0.88f,
+                            label = "swipeDeleteScale"
                         )
 
                         SwipeToDismissBox(
@@ -454,30 +529,40 @@ fun HistoryScreen(
                             enableDismissFromStartToEnd = false,
                             enableDismissFromEndToStart = true,
                             backgroundContent = {
-                                val bgColor = if (dismissState.targetValue == SwipeToDismissBoxValue.EndToStart) {
-                                    MaterialTheme.colorScheme.errorContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerHighest
-                                }
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .clip(RoundedCornerShape(14.dp))
                                         .background(bgColor)
                                         .padding(horizontal = 20.dp),
                                     contentAlignment = Alignment.CenterEnd
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Delete,
-                                        contentDescription = "Delete",
-                                        tint = MaterialTheme.colorScheme.onErrorContainer
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.scale(iconScale)
+                                    ) {
+                                        if (pastThreshold) {
+                                            Text(
+                                                text = "Delete",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = contentTint
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Delete",
+                                            tint = contentTint
+                                        )
+                                    }
                                 }
                             }
                         ) {
                             HistoryItemCard(
                                 item = item,
                                 isFromPhone = item.originDeviceId == uiState.phoneDeviceId,
+                                darkTheme = darkTheme,
                                 mediaFile = if (item.contentType == ContentType.IMAGE) resolveMediaFile(item.mediaId) else null,
                                 mediaRevision = uiState.mediaRevision,
                                 onClick = {
@@ -569,6 +654,7 @@ fun HistoryScreen(
 private fun HistoryItemCard(
     item: ClipItem,
     isFromPhone: Boolean,
+    darkTheme: Boolean,
     mediaFile: File?,
     mediaRevision: Long,
     onClick: () -> Unit,
@@ -583,116 +669,245 @@ private fun HistoryItemCard(
         MainUiHelpers.formatRelativeTime(item.createdAtMs)
     }
 
-    ElevatedCard(
+    // Distinct vibrant color themes for Phone (Teal) vs Laptop (Indigo)
+    val accentColor = if (isFromPhone) {
+        if (darkTheme) Color(0xFF2DD4BF) else Color(0xFF0D9488)
+    } else {
+        if (darkTheme) Color(0xFF818CF8) else Color(0xFF4F46E5)
+    }
+    val cardBaseColor = if (darkTheme) Color(0xFF1E293B) else Color(0xFFFFFFFF)
+    val cardTintAlpha = if (darkTheme) 0.14f else 0.08f
+    val sourceBadgeBg = accentColor.copy(alpha = if (darkTheme) 0.22f else 0.15f)
+    val sourceBadgeText = if (isFromPhone) {
+        if (darkTheme) Color(0xFF5EEAD4) else Color(0xFF0F766E)
+    } else {
+        if (darkTheme) Color(0xFFA5B4FC) else Color(0xFF4338CA)
+    }
+    val linkColor = if (darkTheme) Color(0xFF38BDF8) else Color(0xFF0284C7)
+    val imageBadgeColor = if (darkTheme) Color(0xFFC084FC) else Color(0xFF7C3AED)
+    val pinBadgeColor = if (darkTheme) Color(0xFFFBBF24) else Color(0xFFD97706)
+    val borderStroke = if (item.isPinned) {
+        BorderStroke(1.2.dp, pinBadgeColor.copy(alpha = 0.65f))
+    } else {
+        BorderStroke(1.dp, accentColor.copy(alpha = if (darkTheme) 0.28f else 0.22f))
+    }
+
+    Surface(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = if (item.isPinned) {
-                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerLow
-            }
-        )
+        shape = RoundedCornerShape(14.dp),
+        color = cardBaseColor,
+        tonalElevation = 1.dp,
+        shadowElevation = 1.dp,
+        border = borderStroke
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 6.dp)
+                .background(accentColor.copy(alpha = cardTintAlpha))
+                .height(IntrinsicSize.Min)
         ) {
-            Row(
+            // Left color stripe marking Phone (Teal) vs Laptop (Indigo)
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .width(5.dp)
+                    .fillMaxHeight()
+                    .background(accentColor)
+            )
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 6.dp)
             ) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    shape = RoundedCornerShape(6.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = sourceIcon,
-                            contentDescription = null,
-                            modifier = Modifier.size(12.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = sourceLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Surface(
+                            color = sourceBadgeBg,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = sourceIcon,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(13.dp),
+                                    tint = sourceBadgeText
+                                )
+                                Text(
+                                    text = sourceLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = sourceBadgeText
+                                )
+                            }
+                        }
+
+                        if (canOpenUrl) {
+                            Surface(
+                                color = linkColor.copy(alpha = if (darkTheme) 0.20f else 0.12f),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Link,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(12.dp),
+                                        tint = linkColor
+                                    )
+                                    Text(
+                                        text = "Link",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = linkColor
+                                    )
+                                }
+                            }
+                        } else if (item.contentType == ContentType.IMAGE) {
+                            Surface(
+                                color = imageBadgeColor.copy(alpha = if (darkTheme) 0.20f else 0.12f),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "Image",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = imageBadgeColor,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        if (item.isPinned) {
+                            Surface(
+                                color = pinBadgeColor.copy(alpha = if (darkTheme) 0.22f else 0.15f),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "Pinned",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = pinBadgeColor,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                     }
-                }
-                Text(
-                    text = relativeTime,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            if (item.contentType == ContentType.IMAGE) {
-                ImageHistoryPreview(
-                    item = item,
-                    mediaFile = mediaFile,
-                    mediaRevision = mediaRevision
-                )
-            } else {
-                Text(
-                    text = item.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(end = 8.dp)
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (canOpenUrl) {
-                    IconButton(onClick = onOpenUrl) {
-                        Icon(
-                            imageVector = Icons.Default.OpenInBrowser,
-                            contentDescription = "Open URL",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                IconButton(onClick = onTogglePin) {
-                    Icon(
-                        imageVector = if (item.isPinned) {
-                            Icons.Default.PushPin
-                        } else {
-                            Icons.Outlined.PushPin
-                        },
-                        contentDescription = if (item.isPinned) "Unpin" else "Pin",
-                        tint = if (item.isPinned) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(20.dp)
+                    Text(
+                        text = relativeTime,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                IconButton(onClick = onDelete) {
-                    Icon(
-                        imageVector = Icons.Default.Delete,
-                        contentDescription = "Delete",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
+
+                Spacer(modifier = Modifier.height(7.dp))
+
+                if (item.contentType == ContentType.IMAGE) {
+                    ImageHistoryPreview(
+                        item = item,
+                        mediaFile = mediaFile,
+                        mediaRevision = mediaRevision
                     )
+                } else if (canOpenUrl) {
+                    Text(
+                        text = item.text,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            textDecoration = TextDecoration.Underline
+                        ),
+                        fontWeight = FontWeight.Medium,
+                        color = linkColor,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onOpenUrl)
+                            .padding(vertical = 2.dp, horizontal = 2.dp)
+                    )
+                } else {
+                    Text(
+                        text = item.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (canOpenUrl) {
+                        TextButton(
+                            onClick = onOpenUrl,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.OpenInBrowser,
+                                contentDescription = "Open link",
+                                tint = linkColor,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Open",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = linkColor
+                            )
+                        }
+                    }
+                    IconButton(onClick = onClick) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "Copy & send to laptop",
+                            tint = accentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = onTogglePin) {
+                        Icon(
+                            imageVector = if (item.isPinned) {
+                                Icons.Default.PushPin
+                            } else {
+                                Icons.Outlined.PushPin
+                            },
+                            contentDescription = if (item.isPinned) "Unpin" else "Pin",
+                            tint = if (item.isPinned) {
+                                pinBadgeColor
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "Delete",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                 }
             }
         }

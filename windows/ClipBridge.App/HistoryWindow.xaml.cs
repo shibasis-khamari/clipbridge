@@ -263,15 +263,28 @@ public partial class HistoryWindow : Window
         }
     }
 
+    private void OnPreviewTextClicked(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: ClipItem item } && item.ContentType == ContentType.Url)
+        {
+            e.Handled = true;
+            OpenSafeUrl(item);
+        }
+    }
+
     private void OnOpenUrlClicked(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { Tag: ClipItem item })
+        if (sender is FrameworkElement { Tag: ClipItem item })
         {
-            return;
+            OpenSafeUrl(item);
         }
+    }
 
+    private void OpenSafeUrl(ClipItem item)
+    {
         if (!Uri.TryCreate(item.Text.Trim(), UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            string.IsNullOrEmpty(uri.Host))
         {
             ShowToast("Only http/https links can be opened");
             return;
