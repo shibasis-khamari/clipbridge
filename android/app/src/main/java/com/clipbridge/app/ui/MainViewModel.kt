@@ -438,8 +438,9 @@ class MainViewModel(
     fun pushHistoryItem(item: ClipItem): String {
         val currentState = ClipBridgeStateHolder.state.value
         if (securePrefs.getPairingPayload() != null) {
+            // Pass only the item ID over Binder to avoid TransactionTooLargeException on clips up to 512 KiB.
             dispatchServiceAction(ClipBridgeService.ACTION_PUSH_HISTORY_ITEM) {
-                putExtra(ClipBridgeService.EXTRA_TEXT, item.text)
+                putExtra(ClipBridgeService.EXTRA_ITEM_ID, item.id)
             }
         } else {
             // Fallback local copy if somehow unpaired.

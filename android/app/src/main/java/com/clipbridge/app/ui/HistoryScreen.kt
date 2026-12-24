@@ -114,7 +114,7 @@ fun HistoryScreen(
         else -> Color(0xFFED6C02)
     }
 
-    val shizukuActive = serviceState.shizukuActive || uiState.checklist.shizukuGranted
+    val shizukuActive = serviceState.shizukuActive
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },

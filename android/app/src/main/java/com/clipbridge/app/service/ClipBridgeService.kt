@@ -326,14 +326,24 @@ class ClipBridgeService : Service() {
             }
 
             ACTION_PUSH_HISTORY_ITEM -> {
-                val text = intent.getStringExtra(EXTRA_TEXT)
-                if (!text.isNullOrEmpty()) {
+                val itemId = intent.getStringExtra(EXTRA_ITEM_ID)
+                val fallbackText = intent.getStringExtra(EXTRA_TEXT)
+                if (!itemId.isNullOrBlank() || !fallbackText.isNullOrEmpty()) {
                     serviceScope.launch {
-                        val classified = com.clipbridge.app.core.TextClassifier.classify(text)
-                        if (classified.kind == com.clipbridge.app.core.ClassifyResultKind.ACCEPT) {
-                            clipboardWriter.writeLiveText(classified.normalizedText, classified.contentHash)
+                        val text = if (!itemId.isNullOrBlank()) {
+                            historyDatabase.historyDao().getById(itemId)
+                                ?.takeIf { !it.isDeleted }
+                                ?.text
+                        } else {
+                            fallbackText
                         }
-                        coordinator?.handleLocalClipboardText(text, forcePushFromHistory = true)
+                        if (!text.isNullOrEmpty()) {
+                            val classified = com.clipbridge.app.core.TextClassifier.classify(text)
+                            if (classified.kind == com.clipbridge.app.core.ClassifyResultKind.ACCEPT) {
+                                clipboardWriter.writeLiveText(classified.normalizedText, classified.contentHash)
+                            }
+                            coordinator?.handleLocalClipboardText(text, forcePushFromHistory = true)
+                        }
                     }
                 }
             }

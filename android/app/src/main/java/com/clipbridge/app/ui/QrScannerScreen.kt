@@ -330,7 +330,6 @@ private fun CameraQrPreview(
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
-    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val reader = remember {
         MultiFormatReader().apply {
             setHints(
@@ -343,13 +342,21 @@ private fun CameraQrPreview(
     }
 
     DisposableEffect(lifecycleOwner, previewView) {
+        val analysisExecutor = Executors.newSingleThreadExecutor()
         val providerFuture = ProcessCameraProvider.getInstance(context)
         val mainExecutor = ContextCompat.getMainExecutor(context)
         var boundProvider: ProcessCameraProvider? = null
+        var disposed = false
 
         providerFuture.addListener({
+            if (disposed) {
+                return@addListener
+            }
             try {
                 val cameraProvider = providerFuture.get()
+                if (disposed) {
+                    return@addListener
+                }
                 boundProvider = cameraProvider
 
                 val preview = Preview.Builder().build().also {
@@ -361,7 +368,7 @@ private fun CameraQrPreview(
 
                 analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                     try {
-                        if (scanHandled.get()) {
+                        if (disposed || scanHandled.get()) {
                             return@setAnalyzer
                         }
                         val decoded = decodeQrFromImageProxy(imageProxy, reader)
@@ -388,6 +395,7 @@ private fun CameraQrPreview(
         }, mainExecutor)
 
         onDispose {
+            disposed = true
             try {
                 boundProvider?.unbindAll()
             } catch (_: Exception) {
