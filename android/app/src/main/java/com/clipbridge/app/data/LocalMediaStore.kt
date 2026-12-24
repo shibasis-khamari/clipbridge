@@ -1,5 +1,10 @@
 package com.clipbridge.app.data
 
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -14,6 +19,8 @@ class LocalMediaStore(
     private val clockMs: () -> Long = System::currentTimeMillis
 ) {
     private val gate = Any()
+    private val _mediaRevision = MutableStateFlow(0L)
+    val mediaRevision: StateFlow<Long> = _mediaRevision.asStateFlow()
 
     init {
         if (!mediaDir.exists()) {
@@ -54,28 +61,30 @@ class LocalMediaStore(
             val target = File(mediaDir, "$mediaId.$ext")
             val temp = File(mediaDir, "$mediaId.$ext.tmp")
 
-            // Remove any prior file for the same mediaId with a different extension.
-            for (otherExt in SUPPORTED_EXTENSIONS) {
-                if (otherExt != ext) {
-                    val stale = File(mediaDir, "$mediaId.$otherExt")
-                    if (stale.exists()) {
-                        stale.delete()
-                    }
-                }
-            }
-
             try {
                 FileOutputStream(temp).use { fos ->
                     fos.write(bytes)
                     fos.fd.sync()
                 }
-                if (target.exists() && !target.delete()) {
-                    throw IllegalStateException("Failed to replace existing media file '${target.name}'.")
-                }
                 if (!temp.renameTo(target)) {
-                    // Fallback copy+delete if rename fails across filesystem boundaries.
-                    temp.copyTo(target, overwrite = true)
-                    temp.delete()
+                    // Fallback delete+rename (needed on Windows tests when overwriting existing target)
+                    // or copy+delete across filesystem boundaries.
+                    if (target.exists() && !target.delete()) {
+                        throw IllegalStateException("Failed to replace existing media file '${target.name}'.")
+                    }
+                    if (!temp.renameTo(target)) {
+                        temp.copyTo(target, overwrite = true)
+                        temp.delete()
+                    }
+                }
+                // Remove any prior file for the same mediaId with a different extension.
+                for (otherExt in SUPPORTED_EXTENSIONS) {
+                    if (otherExt != ext) {
+                        val stale = File(mediaDir, "$mediaId.$otherExt")
+                        if (stale.exists()) {
+                            stale.delete()
+                        }
+                    }
                 }
                 target.setLastModified(clockMs())
             } catch (ex: Exception) {
@@ -84,6 +93,7 @@ class LocalMediaStore(
                 }
                 throw ex
             }
+            _mediaRevision.update { it + 1L }
             return target to actualHash
         }
     }
@@ -138,14 +148,24 @@ class LocalMediaStore(
                     deleted = true
                 }
             }
+            if (deleted) {
+                _mediaRevision.update { it + 1L }
+            }
             return deleted
         }
     }
 
     /**
-     * Removes unreferenced media files not present in [referencedMediaIds].
+     * Removes unreferenced media files not present in [referencedMediaIds] or [protectedMediaIds]
+     * whose age is at least [graceMs] (default 10 minutes so in-flight uploads are not deleted).
      */
-    fun deleteUnreferenced(referencedMediaIds: Set<String>): Int {
+    fun deleteUnreferenced(
+        referencedMediaIds: Set<String>,
+        nowMs: Long = clockMs(),
+        graceMs: Long = ORPHAN_GRACE_MS,
+        protectedMediaIds: Set<String> = emptySet()
+    ): Int {
+        require(graceMs >= 0L) { "graceMs must be non-negative." }
         synchronized(gate) {
             val files = mediaDir.listFiles() ?: return 0
             var removed = 0
@@ -154,9 +174,18 @@ class LocalMediaStore(
                     continue
                 }
                 val id = mediaIdFromFileName(file.name) ?: continue
-                if (id !in referencedMediaIds && file.delete()) {
+                if (id in referencedMediaIds || id in protectedMediaIds) {
+                    continue
+                }
+                if (nowMs - file.lastModified() < graceMs) {
+                    continue
+                }
+                if (file.delete()) {
                     removed++
                 }
+            }
+            if (removed > 0) {
+                _mediaRevision.update { it + 1L }
             }
             return removed
         }
@@ -222,6 +251,9 @@ class LocalMediaStore(
                 }
             }
 
+            if (removed > 0) {
+                _mediaRevision.update { it + 1L }
+            }
             return removed
         }
     }
@@ -230,6 +262,7 @@ class LocalMediaStore(
         const val MAX_IMAGE_BYTES: Int = 15 * 1024 * 1024
         const val DEFAULT_MAX_CACHE_BYTES: Long = 200L * 1024L * 1024L
         const val DEFAULT_MAX_AGE_DAYS: Long = 30L
+        const val ORPHAN_GRACE_MS: Long = 600_000L
         private const val MILLIS_PER_DAY: Long = 86_400_000L
         private const val TEMP_FILE_TTL_MS: Long = 60L * 60L * 1_000L
 
@@ -237,20 +270,42 @@ class LocalMediaStore(
         private val SUPPORTED_EXTENSIONS = listOf("png", "jpg", "webp")
         private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
+        @Volatile
+        private var sharedInstance: LocalMediaStore? = null
+
+        /**
+         * Returns the process-wide shared [LocalMediaStore] instance so [com.clipbridge.app.service.ClipBridgeService]
+         * and the Compose UI observe the same `mediaRevision` updates.
+         */
+        fun getInstance(context: Context): LocalMediaStore {
+            val existing = sharedInstance
+            if (existing != null) {
+                return existing
+            }
+            return synchronized(this) {
+                sharedInstance ?: LocalMediaStore(
+                    File((context.applicationContext ?: context).filesDir, "media")
+                ).also { sharedInstance = it }
+            }
+        }
+
         fun validateMediaId(mediaId: String): Boolean = MEDIA_ID_REGEX.matches(mediaId)
 
-        fun extensionForMimeType(mimeType: String): String? = when (mimeType.lowercase()) {
+        fun extensionForMimeType(mimeType: String): String? = when (normalizeMimeType(mimeType)) {
             "image/png" -> "png"
-            "image/jpeg", "image/jpg" -> "jpg"
+            "image/jpeg" -> "jpg"
             "image/webp" -> "webp"
             else -> null
         }
 
-        fun normalizeMimeType(mimeType: String?): String? = when (mimeType?.lowercase()) {
-            "image/png" -> "image/png"
-            "image/jpeg", "image/jpg" -> "image/jpeg"
-            "image/webp" -> "image/webp"
-            else -> null
+        fun normalizeMimeType(mimeType: String?): String? {
+            val core = mimeType?.substringBefore(';')?.trim()?.lowercase() ?: return null
+            return when (core) {
+                "image/png" -> "image/png"
+                "image/jpeg" -> "image/jpeg"
+                "image/webp" -> "image/webp"
+                else -> null
+            }
         }
 
         fun mimeTypeForExtension(ext: String): String? = when (ext.lowercase()) {

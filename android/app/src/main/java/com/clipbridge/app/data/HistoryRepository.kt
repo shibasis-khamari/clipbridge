@@ -112,6 +112,25 @@ class HistoryRepository(
     }
 
     /**
+     * Replaces the stored media metadata on an active item (e.g., when a pruned blob is re-staged via dedup).
+     */
+    fun updateItemMedia(
+        id: String,
+        mediaId: String,
+        mimeType: String,
+        byteSize: Long,
+        width: Int,
+        height: Int,
+        updatedAtMs: Long
+    ): Boolean {
+        require(id.isNotBlank()) { "id must not be blank." }
+        require(mediaId.isNotBlank()) { "mediaId must not be blank." }
+        return db.runInTransaction(Callable {
+            dao.updateItemMedia(id, mediaId, mimeType, byteSize, width, height, updatedAtMs) > 0
+        })
+    }
+
+    /**
      * Tombstones an active item with [deletedAtMs] and deletes its local media file if unreferenced.
      */
     fun deleteItem(id: String, deletedAtMs: Long): Boolean {
@@ -121,6 +140,7 @@ class HistoryRepository(
             val existing = dao.getById(id)
             val changed = dao.markDeleted(id, deletedAtMs) > 0
             if (changed && existing?.mediaId != null && dao.countActiveReferencesToMedia(existing.mediaId) == 0) {
+                dao.deleteLocalMeta(PENDING_UPLOAD_KEY_PREFIX + existing.mediaId)
                 orphanedMediaId = existing.mediaId
             }
             changed
@@ -131,20 +151,80 @@ class HistoryRepository(
 
     /**
      * Tombstones all non-pinned active items at or before [clearedBeforeMs], advances the watermark,
-     * and deletes any unreferenced media files from disk.
+     * and deletes only media files cleared by this operation that have zero remaining references
+     * and are not pending upload.
      */
     fun applyClearUnpinned(clearedBeforeMs: Long, originDeviceId: String): Int {
         require(originDeviceId.isNotBlank()) { "originDeviceId must not be blank." }
+        val mediaIdsToDelete = ArrayList<String>()
         val cleared = db.runInTransaction(Callable {
             val currentWatermark = getLocalMetaLong(CLEAR_WATERMARK_KEY)
             val newWatermark = maxOf(currentWatermark, clearedBeforeMs)
             dao.putLocalMeta(LocalMetaEntity(key = CLEAR_WATERMARK_KEY, value = newWatermark.toString()))
-            dao.clearUnpinnedBefore(clearedBeforeMs)
+            val candidateMediaIds = dao.getUnpinnedMediaIdsAtOrBefore(clearedBeforeMs)
+            val changed = dao.clearUnpinnedBefore(clearedBeforeMs)
+            if (changed > 0 && candidateMediaIds.isNotEmpty()) {
+                val pending = getPendingUploadMediaIds().toSet()
+                for (mediaId in candidateMediaIds) {
+                    if (dao.countActiveReferencesToMedia(mediaId) == 0 && mediaId !in pending) {
+                        mediaIdsToDelete.add(mediaId)
+                    }
+                }
+            }
+            changed
         })
-        if (cleared > 0 && mediaStore != null) {
-            mediaStore.deleteUnreferenced(getReferencedMediaIds())
+        if (mediaStore != null) {
+            for (mediaId in mediaIdsToDelete) {
+                mediaStore.delete(mediaId)
+            }
         }
         return cleared
+    }
+
+    /**
+     * Marks [mediaId] in `local_meta` as waiting for HTTP `PUT /media/{id}` completion.
+     */
+    fun markMediaPendingUpload(mediaId: String, itemId: String = "1") {
+        require(mediaId.isNotBlank()) { "mediaId must not be blank." }
+        dao.putLocalMeta(
+            LocalMetaEntity(
+                key = PENDING_UPLOAD_KEY_PREFIX + mediaId,
+                value = itemId.ifBlank { "1" }
+            )
+        )
+    }
+
+    /**
+     * Clears the pending-upload marker for [mediaId] after HTTP upload succeeds or item is discarded.
+     */
+    fun clearMediaPendingUpload(mediaId: String) {
+        if (mediaId.isBlank()) return
+        dao.deleteLocalMeta(PENDING_UPLOAD_KEY_PREFIX + mediaId)
+    }
+
+    /**
+     * Returns `true` when [mediaId] has an incomplete local media upload in `local_meta`.
+     */
+    fun isMediaPendingUpload(mediaId: String): Boolean {
+        if (mediaId.isBlank()) return false
+        return dao.getLocalMeta(PENDING_UPLOAD_KEY_PREFIX + mediaId) != null
+    }
+
+    /**
+     * Returns all media IDs currently marked as pending upload in `local_meta`.
+     */
+    fun getPendingUploadMediaIds(): List<String> =
+        dao.getPendingUploadMetaKeys()
+            .mapNotNull { key ->
+                key.removePrefix(PENDING_UPLOAD_KEY_PREFIX).takeIf { it.isNotBlank() }
+            }
+
+    /**
+     * Returns the most recent active [ClipItem] referencing [mediaId], or `null` if none exists.
+     */
+    fun getActiveByMediaId(mediaId: String): ClipItem? {
+        if (mediaId.isBlank()) return null
+        return dao.getActiveByMediaId(mediaId)?.toDomain()
     }
 
     /**
@@ -252,10 +332,15 @@ class HistoryRepository(
             count
         })
         if (mediaStore != null) {
-            mediaStore.deleteUnreferenced(getReferencedMediaIds())
+            val pendingUploads = getPendingUploadMediaIds().toSet()
+            mediaStore.deleteUnreferenced(
+                referencedMediaIds = getReferencedMediaIds(),
+                nowMs = nowMs,
+                protectedMediaIds = pendingUploads
+            )
             mediaStore.prune(
                 nowMs = nowMs,
-                protectedMediaIds = getPinnedMediaIds()
+                protectedMediaIds = getPinnedMediaIds() + pendingUploads
             )
         }
         return pruned
@@ -328,6 +413,7 @@ class HistoryRepository(
     companion object {
         private const val CLEAR_WATERMARK_KEY = "last_cleared_before_ms"
         private const val SEQ_KEY_PREFIX = "seq:"
+        private const val PENDING_UPLOAD_KEY_PREFIX = "pending_upload:"
         private const val MILLIS_PER_DAY = 86_400_000L
     }
 }

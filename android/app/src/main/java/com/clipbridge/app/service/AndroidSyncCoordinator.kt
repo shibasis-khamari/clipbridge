@@ -38,6 +38,9 @@ class AndroidSyncCoordinator(
     private val onRemoteImageReceived: (item: ClipItem, shouldWriteClipboard: Boolean, onReadyToAck: () -> Unit) -> Unit = { _, _, onReady -> onReady() },
     private val onHistoryBatchImageReceived: (item: ClipItem) -> Unit = {},
     private val onMediaUploadRequested: (item: ClipItem, onUploaded: (Boolean) -> Unit) -> Unit = { _, onDone -> onDone(true) },
+    private val mediaFileExists: (mediaId: String) -> Boolean = { true },
+    private val deleteLocalMedia: (mediaId: String) -> Unit = {},
+    private val onPendingMediaUploadsAvailable: () -> Unit = {},
     private val onTooLargeSkipped: (message: String) -> Unit = {},
     private val onStatusChanged: (status: ConnectionStatus, detail: String) -> Unit = { _, _ -> },
     private val onHistoryChanged: () -> Unit = {},
@@ -57,6 +60,7 @@ class AndroidSyncCoordinator(
     private var pendingChallengeNonce: String? = null
     private var latestSessionEpoch: Long = 0L
     private var catchUpCompleted: Boolean = false
+    private var sessionCatchUpCursorSeq: Long = 0L
     private var isPausedFlag: Boolean = initialPaused
     private var isDetachedFlag: Boolean = false
     private var underlyingStatus: ConnectionStatus = ConnectionStatus.TailscaleOff
@@ -74,6 +78,19 @@ class AndroidSyncCoordinator(
     private data class CatchUpEntry(
         val json: String,
         val metadataEntries: List<Pair<MetadataKey, Long>>
+    )
+
+    private data class CatchUpPlan(
+        val entries: List<CatchUpEntry>,
+        val highestProcessedSeq: Long,
+        val blockedOnPendingUpload: Boolean
+    )
+
+    private data class ValidatedImageFields(
+        val mediaId: String,
+        val mimeType: String,
+        val byteSize: Long,
+        val contentHash: String
     )
 
     val isPaused: Boolean
@@ -99,6 +116,7 @@ class AndroidSyncCoordinator(
             awaitingHelloAck = false
             pendingChallengeNonce = null
             catchUpCompleted = false
+            sessionCatchUpCursorSeq = 0L
             latestSessionEpoch++
         }
     }
@@ -164,6 +182,7 @@ class AndroidSyncCoordinator(
             awaitingHelloAck = false
             pendingChallengeNonce = null
             catchUpCompleted = false
+            sessionCatchUpCursorSeq = 0L
             return epoch
         }
     }
@@ -187,6 +206,7 @@ class AndroidSyncCoordinator(
                     awaitingHelloAck = false
                     pendingChallengeNonce = null
                     catchUpCompleted = false
+                    sessionCatchUpCursorSeq = 0L
                     underlyingStatus = fallbackStatus
                     underlyingDetail = detail
                     shouldEmit = !isPausedFlag
@@ -391,7 +411,11 @@ class AndroidSyncCoordinator(
             }
             return
         }
-        val normalizedHash = sha256Hex.lowercase()
+        val normalizedHash = sha256Hex.trim().lowercase()
+        if (!SHA256_HEX_REGEX.matches(normalizedHash)) {
+            log.warn("Rejected local image with invalid contentHash.")
+            return
+        }
         if (!forcePushFromHistory && echoSuppressor.shouldIgnoreLocalChange(normalizedHash)) {
             return
         }
@@ -399,6 +423,8 @@ class AndroidSyncCoordinator(
         echoSuppressor.recordLocalCopy(normalizedHash)
         val nowMs = clockMs()
         val seq = historyRepository.allocateNextSeq(localDeviceId)
+        val normalizedWidth = maxOf(0, width)
+        val normalizedHeight = maxOf(0, height)
         val item = ClipItem(
             id = UUID.randomUUID().toString(),
             originDeviceId = localDeviceId,
@@ -414,20 +440,55 @@ class AndroidSyncCoordinator(
             mediaId = mediaId,
             mimeType = normalizedMime,
             byteSize = byteSize,
-            width = maxOf(0, width),
-            height = maxOf(0, height)
+            width = normalizedWidth,
+            height = normalizedHeight
         )
 
         val upsert = historyRepository.upsertItem(item)
-        if (upsert.inserted || upsert.deduplicated) {
-            onHistoryChanged()
-        }
         if (upsert.skippedByWatermark) {
+            deleteLocalMedia(mediaId)
             return
         }
 
-        // Preserve original mediaId when dedup matched the top row; still push with our stored blob metadata.
-        val pushItem = upsert.item?.takeIf { it.mediaId != null } ?: item
+        var pushItem = item
+        if (upsert.deduplicated && upsert.item != null) {
+            val existing = upsert.item
+            val existingMediaId = existing.mediaId
+            if (existingMediaId != item.mediaId) {
+                if (existingMediaId != null && mediaFileExists(existingMediaId)) {
+                    deleteLocalMedia(mediaId)
+                    pushItem = existing
+                } else {
+                    historyRepository.updateItemMedia(
+                        id = existing.id,
+                        mediaId = mediaId,
+                        mimeType = normalizedMime,
+                        byteSize = byteSize,
+                        width = normalizedWidth,
+                        height = normalizedHeight,
+                        updatedAtMs = nowMs
+                    )
+                    pushItem = existing.copy(
+                        mediaId = mediaId,
+                        mimeType = normalizedMime,
+                        byteSize = byteSize,
+                        width = normalizedWidth,
+                        height = normalizedHeight,
+                        updatedAtMs = maxOf(existing.updatedAtMs, nowMs)
+                    )
+                }
+            } else {
+                pushItem = existing
+            }
+        }
+
+        if (upsert.inserted || upsert.deduplicated) {
+            onHistoryChanged()
+        }
+
+        val finalMediaId = pushItem.mediaId ?: mediaId
+        historyRepository.markMediaPendingUpload(finalMediaId, pushItem.id)
+
         onMediaUploadRequested(pushItem) { uploaded ->
             if (!uploaded || isDetached) {
                 if (!uploaded) {
@@ -435,6 +496,7 @@ class AndroidSyncCoordinator(
                 }
                 return@onMediaUploadRequested
             }
+            historyRepository.clearMediaPendingUpload(finalMediaId)
             val pushJson = SyncProtocol.encode(
                 SyncMessage.ClipPush(
                     id = item.id,
@@ -454,6 +516,79 @@ class AndroidSyncCoordinator(
             )
             sendIfAuthenticated(pushJson)
         }
+    }
+
+    /**
+     * Marks [mediaId] as uploaded after HTTP `PUT /media/{id}` returns 200 OK.
+     */
+    fun onMediaUploadCompleted(mediaId: String) {
+        if (mediaId.isBlank()) {
+            return
+        }
+        historyRepository.clearMediaPendingUpload(mediaId)
+    }
+
+    /**
+     * Resumes offline catch-up after pending local media uploads complete, sending any newly
+     * unblocked `history_batch` and tombstone frames in strict `seq` order.
+     */
+    fun resumeCatchUpAfterPendingUpload(): Boolean {
+        val sender: (String) -> Boolean
+        val peerDeviceId: String
+        val epoch: Long
+        val afterSeq: Long
+        synchronized(stateGate) {
+            val currentSender = activeSender
+            val currentPeer = connectedPeerDeviceId
+            if (isDetachedFlag || currentSender == null || currentPeer == null) {
+                return false
+            }
+            sender = currentSender
+            peerDeviceId = currentPeer
+            epoch = latestSessionEpoch
+            afterSeq = sessionCatchUpCursorSeq
+        }
+
+        val localWatermark = historyRepository.getLastClearedBeforeMs()
+        val entries = ArrayList<CatchUpEntry>()
+        val (highestProcessedSeq, _) = appendMissedLocalCatchUpEntries(
+            entries = entries,
+            afterSeq = afterSeq,
+            localWatermark = localWatermark
+        )
+
+        if (entries.isEmpty()) {
+            synchronized(stateGate) {
+                if (latestSessionEpoch == epoch) {
+                    sessionCatchUpCursorSeq = maxOf(sessionCatchUpCursorSeq, highestProcessedSeq)
+                }
+            }
+            return true
+        }
+
+        val pendingMetadataEntries = ArrayList<Pair<MetadataKey, Long>>()
+        for (entry in entries) {
+            if (!isSessionEpochCurrent(epoch)) {
+                return false
+            }
+            if (!safeSend(sender, entry.json)) {
+                return false
+            }
+            if (entry.metadataEntries.isNotEmpty()) {
+                pendingMetadataEntries.addAll(entry.metadataEntries)
+            }
+        }
+
+        synchronized(stateGate) {
+            if (latestSessionEpoch != epoch) {
+                return false
+            }
+            if (pendingMetadataEntries.isNotEmpty()) {
+                recordSentMetadataLocked(peerDeviceId, pendingMetadataEntries)
+            }
+            sessionCatchUpCursorSeq = maxOf(sessionCatchUpCursorSeq, highestProcessedSeq)
+        }
+        return true
     }
 
     /**
@@ -629,7 +764,12 @@ class AndroidSyncCoordinator(
         }
 
         val peerLastAckedSeq = helloAck.lastSeenSeqByPeer[localDeviceId] ?: 0L
-        val catchUpEntries = buildCatchUpEntries(
+        synchronized(stateGate) {
+            if (latestSessionEpoch == activeEpoch) {
+                sessionCatchUpCursorSeq = peerLastAckedSeq
+            }
+        }
+        val catchUpPlan = buildCatchUpEntries(
             peerDeviceId = helloAck.deviceId,
             peerLastAckedSeq = peerLastAckedSeq,
             peerClearedBeforeMs = helloAck.lastClearedBeforeMs
@@ -637,7 +777,7 @@ class AndroidSyncCoordinator(
 
         val pendingMetadataEntries = ArrayList<Pair<MetadataKey, Long>>()
         var sentCount = 0
-        for (entry in catchUpEntries) {
+        for (entry in catchUpPlan.entries) {
             if (!isSessionEpochCurrent(activeEpoch)) {
                 return
             }
@@ -650,7 +790,7 @@ class AndroidSyncCoordinator(
             if (!sent) {
                 // Fail closed: do NOT advance SentMetadataCursor if any catch-up frame failed,
                 // because later frames may carry older updatedAtMs timestamps.
-                log.warn("Stopped catch-up after ws.send returned false (sent $sentCount/${catchUpEntries.size}).")
+                log.warn("Stopped catch-up after ws.send returned false (sent $sentCount/${catchUpPlan.entries.size}).")
                 return
             }
             sentCount++
@@ -659,6 +799,7 @@ class AndroidSyncCoordinator(
             }
         }
 
+        val hasPendingUploads: Boolean
         synchronized(stateGate) {
             if (latestSessionEpoch != activeEpoch) {
                 return
@@ -666,9 +807,15 @@ class AndroidSyncCoordinator(
             if (pendingMetadataEntries.isNotEmpty()) {
                 recordSentMetadataLocked(helloAck.deviceId, pendingMetadataEntries)
             }
+            sessionCatchUpCursorSeq = maxOf(sessionCatchUpCursorSeq, catchUpPlan.highestProcessedSeq)
             catchUpCompleted = true
+            hasPendingUploads = catchUpPlan.blockedOnPendingUpload ||
+                historyRepository.getPendingUploadMediaIds().isNotEmpty()
         }
         log.info("Authenticated peer ${helloAck.deviceId}; sent $sentCount catch-up frame(s).")
+        if (hasPendingUploads && !isDetached) {
+            onPendingMediaUploadsAvailable()
+        }
     }
 
     private fun handleClipPush(msg: SyncMessage.ClipPush, sender: (String) -> Boolean) {
@@ -768,20 +915,12 @@ class AndroidSyncCoordinator(
                 "Persisted image clip_push requires a positive seq."
             )
         }
-        val mediaId = msg.mediaId?.trim().orEmpty()
-        if (!LocalMediaStore.validateMediaId(mediaId)) {
-            throw ProtocolViolationException(
-                ProtocolConstants.CLOSE_MALFORMED,
-                "Image clip_push requires a valid media_id."
-            )
-        }
-        val mimeType = LocalMediaStore.normalizeMimeType(msg.mimeType) ?: "image/png"
-        if (msg.byteSize < 0L || msg.byteSize > LocalMediaStore.MAX_IMAGE_BYTES) {
-            throw ProtocolViolationException(
-                ProtocolConstants.CLOSE_OVERSIZED,
-                "Image clip_push byte_size exceeded ${LocalMediaStore.MAX_IMAGE_BYTES} bytes."
-            )
-        }
+        val validated = validateInboundImageFields(
+            mediaIdRaw = msg.mediaId,
+            mimeTypeRaw = msg.mimeType,
+            byteSize = msg.byteSize,
+            contentHashRaw = msg.contentHash
+        )
 
         val item = ClipItem(
             id = msg.id,
@@ -789,15 +928,15 @@ class AndroidSyncCoordinator(
             seq = seq,
             contentType = ContentType.IMAGE,
             text = "",
-            contentHash = msg.contentHash.lowercase(),
+            contentHash = validated.contentHash,
             createdAtMs = msg.createdAtMs,
             isPinned = false,
             isDeleted = false,
             deletedAtMs = null,
             updatedAtMs = msg.createdAtMs,
-            mediaId = mediaId,
-            mimeType = mimeType,
-            byteSize = msg.byteSize,
+            mediaId = validated.mediaId,
+            mimeType = validated.mimeType,
+            byteSize = validated.byteSize,
             width = maxOf(0, msg.width),
             height = maxOf(0, msg.height)
         )
@@ -877,34 +1016,27 @@ class AndroidSyncCoordinator(
             }
 
             if (contentType == ContentType.IMAGE) {
-                val mediaId = entry.mediaId?.trim().orEmpty()
-                if (!LocalMediaStore.validateMediaId(mediaId)) {
-                    throw ProtocolViolationException(
-                        ProtocolConstants.CLOSE_MALFORMED,
-                        "history_batch image item requires a valid media_id."
-                    )
-                }
-                if (entry.byteSize < 0L || entry.byteSize > LocalMediaStore.MAX_IMAGE_BYTES) {
-                    throw ProtocolViolationException(
-                        ProtocolConstants.CLOSE_OVERSIZED,
-                        "history_batch image item byte_size exceeded ${LocalMediaStore.MAX_IMAGE_BYTES} bytes."
-                    )
-                }
+                val validated = validateInboundImageFields(
+                    mediaIdRaw = entry.mediaId,
+                    mimeTypeRaw = entry.mimeType,
+                    byteSize = entry.byteSize,
+                    contentHashRaw = entry.contentHash
+                )
                 val item = ClipItem(
                     id = entry.id,
                     originDeviceId = entry.originDeviceId,
                     seq = entry.seq,
                     contentType = ContentType.IMAGE,
                     text = "",
-                    contentHash = entry.contentHash.lowercase(),
+                    contentHash = validated.contentHash,
                     createdAtMs = entry.createdAtMs,
                     isPinned = entry.isPinned,
                     isDeleted = false,
                     deletedAtMs = null,
                     updatedAtMs = entry.createdAtMs,
-                    mediaId = mediaId,
-                    mimeType = LocalMediaStore.normalizeMimeType(entry.mimeType) ?: "image/png",
-                    byteSize = entry.byteSize,
+                    mediaId = validated.mediaId,
+                    mimeType = validated.mimeType,
+                    byteSize = validated.byteSize,
                     width = maxOf(0, entry.width),
                     height = maxOf(0, entry.height)
                 )
@@ -992,11 +1124,55 @@ class AndroidSyncCoordinator(
         }
     }
 
+    private fun validateInboundImageFields(
+        mediaIdRaw: String?,
+        mimeTypeRaw: String?,
+        byteSize: Long,
+        contentHashRaw: String
+    ): ValidatedImageFields {
+        val mediaId = mediaIdRaw?.trim().orEmpty()
+        if (!LocalMediaStore.validateMediaId(mediaId)) {
+            throw ProtocolViolationException(
+                ProtocolConstants.CLOSE_MALFORMED,
+                "Invalid media_id format."
+            )
+        }
+        val mimeType = LocalMediaStore.normalizeMimeType(mimeTypeRaw)
+            ?: throw ProtocolViolationException(
+                ProtocolConstants.CLOSE_MALFORMED,
+                "Unsupported or missing image mime_type '${mimeTypeRaw ?: ""}'."
+            )
+        if (byteSize <= 0L) {
+            throw ProtocolViolationException(
+                ProtocolConstants.CLOSE_MALFORMED,
+                "Image byte_size must be positive."
+            )
+        }
+        if (byteSize > LocalMediaStore.MAX_IMAGE_BYTES) {
+            throw ProtocolViolationException(
+                ProtocolConstants.CLOSE_OVERSIZED,
+                "Image byte_size exceeded ${LocalMediaStore.MAX_IMAGE_BYTES} bytes."
+            )
+        }
+        if (!SHA256_HEX_REGEX.matches(contentHashRaw)) {
+            throw ProtocolViolationException(
+                ProtocolConstants.CLOSE_MALFORMED,
+                "Invalid image content_hash."
+            )
+        }
+        return ValidatedImageFields(
+            mediaId = mediaId,
+            mimeType = mimeType,
+            byteSize = byteSize,
+            contentHash = contentHashRaw
+        )
+    }
+
     private fun buildCatchUpEntries(
         peerDeviceId: String,
         peerLastAckedSeq: Long,
         peerClearedBeforeMs: Long
-    ): List<CatchUpEntry> {
+    ): CatchUpPlan {
         val entries = ArrayList<CatchUpEntry>()
 
         val cursorUpdatedMs: Long
@@ -1030,40 +1206,11 @@ class AndroidSyncCoordinator(
             )
         }
 
-        val missedLocal = historyRepository.getMissedItemsSince(localDeviceId, peerLastAckedSeq)
-        val activeMissed = ArrayList<ClipItem>()
-        val missedTombstones = ArrayList<ClipItem>()
-        for (item in missedLocal) {
-            if (item.contentType == ContentType.OTP) {
-                continue
-            }
-            if (item.isDeleted) {
-                if (shouldEmitCatchUpDelete(item, localWatermark)) {
-                    missedTombstones.add(item)
-                }
-            } else {
-                activeMissed.add(item)
-            }
-        }
-
-        appendHistoryBatchEntries(entries, activeMissed)
-
-        for (deleted in missedTombstones) {
-            entries.add(
-                CatchUpEntry(
-                    json = SyncProtocol.encode(
-                        SyncMessage.ItemDelete(
-                            id = deleted.id,
-                            deletedAtMs = deleted.deletedAtMs ?: deleted.updatedAtMs,
-                            originDeviceId = deleted.originDeviceId
-                        )
-                    ),
-                    metadataEntries = listOf(
-                        MetadataKey(deleted.id, isDeleted = true, isPinned = deleted.isPinned) to deleted.updatedAtMs
-                    )
-                )
-            )
-        }
+        val (highestProcessedSeq, blockedOnPendingUpload) = appendMissedLocalCatchUpEntries(
+            entries = entries,
+            afterSeq = peerLastAckedSeq,
+            localWatermark = localWatermark
+        )
 
         appendOfflineMetadataEntries(
             entries = entries,
@@ -1087,7 +1234,69 @@ class AndroidSyncCoordinator(
             )
         }
 
-        return entries
+        return CatchUpPlan(
+            entries = entries,
+            highestProcessedSeq = highestProcessedSeq,
+            blockedOnPendingUpload = blockedOnPendingUpload
+        )
+    }
+
+    private fun appendMissedLocalCatchUpEntries(
+        entries: MutableList<CatchUpEntry>,
+        afterSeq: Long,
+        localWatermark: Long
+    ): Pair<Long, Boolean> {
+        val missedLocal = historyRepository.getMissedItemsSince(localDeviceId, afterSeq)
+        val activeMissed = ArrayList<ClipItem>()
+        val missedTombstones = ArrayList<ClipItem>()
+        var highestProcessedSeq = afterSeq
+        var blockedOnPendingUpload = false
+
+        for (item in missedLocal) {
+            if (item.contentType == ContentType.OTP) {
+                highestProcessedSeq = maxOf(highestProcessedSeq, item.seq)
+                continue
+            }
+            if (item.isDeleted) {
+                if (shouldEmitCatchUpDelete(item, localWatermark)) {
+                    missedTombstones.add(item)
+                }
+                highestProcessedSeq = maxOf(highestProcessedSeq, item.seq)
+            } else {
+                if (item.contentType == ContentType.IMAGE &&
+                    !item.mediaId.isNullOrBlank() &&
+                    historyRepository.isMediaPendingUpload(item.mediaId)
+                ) {
+                    // Stop catch-up batching before any un-uploaded image so the peer's
+                    // last_acked_seq never advances past an un-uploaded binary payload.
+                    blockedOnPendingUpload = true
+                    break
+                }
+                activeMissed.add(item)
+                highestProcessedSeq = maxOf(highestProcessedSeq, item.seq)
+            }
+        }
+
+        appendHistoryBatchEntries(entries, activeMissed)
+
+        for (deleted in missedTombstones) {
+            entries.add(
+                CatchUpEntry(
+                    json = SyncProtocol.encode(
+                        SyncMessage.ItemDelete(
+                            id = deleted.id,
+                            deletedAtMs = deleted.deletedAtMs ?: deleted.updatedAtMs,
+                            originDeviceId = deleted.originDeviceId
+                        )
+                    ),
+                    metadataEntries = listOf(
+                        MetadataKey(deleted.id, isDeleted = true, isPinned = deleted.isPinned) to deleted.updatedAtMs
+                    )
+                )
+            )
+        }
+
+        return highestProcessedSeq to blockedOnPendingUpload
     }
 
     private fun appendHistoryBatchEntries(
@@ -1311,5 +1520,6 @@ class AndroidSyncCoordinator(
         const val MAX_FRAME_BYTES = 1024 * 1024
         private const val BASE_BATCH_OVERHEAD_BYTES = 39 // {"v":1,"type":"history_batch","items":[]}
         private const val MAX_RECENT_SEEN_ENTRIES = 1024
+        private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
     }
 }

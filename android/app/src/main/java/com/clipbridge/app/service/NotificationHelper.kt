@@ -124,9 +124,14 @@ class NotificationHelper(private val context: Context) {
      * Posts a subtle alert when a copied item exceeds the 512 KiB UTF-8 sync limit.
      */
     fun showSkippedTooLargeNotification(message: String = AndroidSyncCoordinator.NOTICE_TOO_LARGE_TEXT) {
+        val title = if (message.contains("image", ignoreCase = true)) {
+            "Skipped oversized image"
+        } else {
+            "Skipped >512 KB copy"
+        }
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ALERTS)
             .setSmallIcon(android.R.drawable.stat_notify_error)
-            .setContentTitle("Skipped >512 KB copy")
+            .setContentTitle(title)
             .setContentText(message)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)

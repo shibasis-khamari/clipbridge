@@ -297,14 +297,29 @@ fun OnboardingScreen(
             )
 
             // Step 6: Photos / Screenshots (optional)
+            val mediaStatusText = when {
+                checklist.mediaImagesPermissionGranted -> "Allowed — auto-send active"
+                checklist.mediaImagesPartialAccess -> "Limited photo access — choose 'Allow all' for auto-screenshots"
+                else -> "Optional — not granted"
+            }
+            val mediaStatusKind = when {
+                checklist.mediaImagesPermissionGranted -> StepStatusKind.DONE
+                checklist.mediaImagesPartialAccess -> StepStatusKind.ATTENTION
+                else -> StepStatusKind.PENDING
+            }
+            val mediaButtonLabel = when {
+                checklist.mediaImagesPermissionGranted -> "Photo Settings"
+                checklist.mediaImagesPartialAccess -> "Allow all"
+                else -> "Allow Photos"
+            }
             ChecklistStepCard(
                 stepNumber = 6,
                 title = "Photos / Screenshots (optional)",
-                statusText = if (checklist.mediaImagesPermissionGranted) "Allowed — auto-send active" else "Optional — not granted",
+                statusText = mediaStatusText,
                 hint = "Allows ClipBridge to automatically send new screenshots to your Windows laptop.",
                 leadingIcon = Icons.Default.PhotoLibrary,
-                statusKind = if (checklist.mediaImagesPermissionGranted) StepStatusKind.DONE else StepStatusKind.PENDING,
-                primaryActionLabel = if (checklist.mediaImagesPermissionGranted) "Photo Settings" else "Allow Photos",
+                statusKind = mediaStatusKind,
+                primaryActionLabel = mediaButtonLabel,
                 onPrimaryAction = onRequestMediaImages
             )
 

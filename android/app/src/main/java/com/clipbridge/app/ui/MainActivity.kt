@@ -27,6 +27,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
 import com.clipbridge.app.clipboard.ShizukuClipboardEngine
 import com.clipbridge.app.service.NotificationHelper
+import com.clipbridge.app.service.ScreenshotWatcher
 import rikka.shizuku.Shizuku
 
 /**
@@ -51,9 +52,9 @@ class MainActivity : ComponentActivity() {
         }
 
     private val mediaImagesPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
             viewModel.refreshChecklist()
-            if (granted) {
+            if (ScreenshotWatcher.hasPermission(this)) {
                 viewModel.setAutoSendScreenshots(true)
             }
             viewModel.ensureServiceStarted()
@@ -146,12 +147,12 @@ class MainActivity : ComponentActivity() {
                         onLoadDiagnostics = { viewModel.loadDiagnostics() },
                         onToggleAutoSendScreenshots = { enabled ->
                             if (enabled && !uiState.mediaImagesPermissionGranted) {
-                                viewModel.setAutoSendScreenshots(true)
                                 requestMediaImagesPermission()
                             } else {
                                 viewModel.setAutoSendScreenshots(enabled)
                             }
                         },
+                        onRequestMediaImages = { requestMediaImagesPermission() },
                         resolveMediaFile = { mediaId -> viewModel.resolveMediaFile(mediaId) }
                     )
                 }
@@ -241,10 +242,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestMediaImagesPermission() {
-        val granted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.READ_MEDIA_IMAGES
-        ) == PackageManager.PERMISSION_GRANTED
+        val granted = ScreenshotWatcher.hasPermission(this)
 
         if (granted) {
             val settingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)

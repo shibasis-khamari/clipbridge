@@ -17,10 +17,12 @@ import com.clipbridge.app.core.TextClassifier
 import com.clipbridge.app.core.WireHistoryItem
 import com.clipbridge.app.data.HistoryDatabase
 import com.clipbridge.app.data.HistoryRepository
+import com.clipbridge.app.data.LocalMediaStore
 import com.clipbridge.app.service.AndroidSyncCoordinator
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -28,6 +30,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
+import java.nio.file.Files
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -642,6 +646,7 @@ class AndroidSyncCoordinatorTest {
         sent.clear()
 
         val mediaId = "550e8400-e29b-41d4-a716-446655440000"
+        val hash1 = "a".repeat(64)
         val push = SyncProtocol.encode(
             SyncMessage.ClipPush(
                 id = "img-live-1",
@@ -650,7 +655,7 @@ class AndroidSyncCoordinatorTest {
                 contentType = "image",
                 persistInHistory = true,
                 text = "",
-                contentHash = "abcdef0123456789",
+                contentHash = hash1,
                 createdAtMs = nowMs,
                 mediaId = mediaId,
                 mimeType = "image/png",
@@ -676,6 +681,7 @@ class AndroidSyncCoordinatorTest {
 
         // history_batch image item triggers lazy download only (never clipboard write).
         val mediaId2 = "11111111-2222-3333-4444-555555555555"
+        val hash2 = "b".repeat(64)
         coordinator.handleIncomingMessage(
             SyncProtocol.encode(
                 SyncMessage.HistoryBatch(
@@ -686,7 +692,7 @@ class AndroidSyncCoordinatorTest {
                             seq = 2L,
                             contentType = "image",
                             text = "",
-                            contentHash = "fedcba9876543210",
+                            contentHash = hash2,
                             createdAtMs = nowMs + 10L,
                             isPinned = false,
                             mediaId = mediaId2,
@@ -703,6 +709,323 @@ class AndroidSyncCoordinatorTest {
         assertEquals(1, remoteImages.size)
         assertTrue(lazyImages.contains("img-hb-1"))
         assertEquals(2, repo.search("", HistoryFilter.IMAGES).size)
+    }
+
+    @Test
+    fun offlineImagePendingUploadWithheldFromHistoryBatchUntilUploadedAndCleared() {
+        var uploadResult = false
+        var pendingFlushTriggered = 0
+        val sent = mutableListOf<String>()
+        val sender: (String) -> Boolean = { sent.add(it); true }
+
+        val coordinator = AndroidSyncCoordinator(
+            localDeviceId = "phone-1",
+            deviceName = "Test Phone",
+            expectedPeerDeviceId = "laptop-1",
+            pairingSecretBase64 = secret,
+            historyRepository = repo,
+            echoSuppressor = EchoSuppressor(clockMs = { nowMs }),
+            clockMs = { nowMs },
+            onMediaUploadRequested = { _, onDone -> onDone(uploadResult) },
+            onPendingMediaUploadsAvailable = { pendingFlushTriggered++ }
+        )
+
+        val mediaId = "550e8400-e29b-41d4-a716-446655440010"
+        val imgHash = "c".repeat(64)
+
+        // While offline: seq=1 text, seq=2 image (upload fails -> stays pending), seq=3 text.
+        coordinator.handleLocalClipboardText("before offline image")
+        nowMs += 100L
+        coordinator.handleLocalImage(
+            mediaId = mediaId,
+            mimeType = "image/png",
+            byteSize = 2048L,
+            width = 100,
+            height = 200,
+            sha256Hex = imgHash
+        )
+        nowMs += 100L
+        coordinator.handleLocalClipboardText("after offline image")
+
+        assertTrue(repo.isMediaPendingUpload(mediaId))
+        assertEquals(listOf(mediaId), repo.getPendingUploadMediaIds())
+
+        // Reconnect: hello_ack triggers catch-up -> only seq=1 is emitted; seq=2 & seq=3 are withheld!
+        completeHandshake(coordinator, sender, peerLastAckedSeq = 0L)
+        val initialBatches = sent.map { SyncProtocol.decode(it) }.filterIsInstance<SyncMessage.HistoryBatch>()
+        val initialIds = initialBatches.flatMap { it.items }.map { it.seq }
+        assertEquals(listOf(1L), initialIds)
+        assertEquals(1, pendingFlushTriggered)
+
+        // Simulate HTTP PUT /media/{id} returning 200 OK on reconnect flush.
+        sent.clear()
+        coordinator.onMediaUploadCompleted(mediaId)
+        assertFalse(repo.isMediaPendingUpload(mediaId))
+        assertTrue(coordinator.resumeCatchUpAfterPendingUpload())
+
+        val resumedBatches = sent.map { SyncProtocol.decode(it) }.filterIsInstance<SyncMessage.HistoryBatch>()
+        val resumedSeqs = resumedBatches.flatMap { it.items }.map { it.seq }
+        assertEquals(listOf(2L, 3L), resumedSeqs)
+        assertEquals(mediaId, resumedBatches.flatMap { it.items }.first { it.seq == 2L }.mediaId)
+
+        // Live upload path marks pending and clears it before emitting clip_push.
+        sent.clear()
+        uploadResult = true
+        val liveMediaId = "550e8400-e29b-41d4-a716-446655440011"
+        val liveHash = "d".repeat(64)
+        nowMs += 100L
+        coordinator.handleLocalImage(
+            mediaId = liveMediaId,
+            mimeType = "image/jpeg",
+            byteSize = 4096L,
+            width = 300,
+            height = 400,
+            sha256Hex = liveHash
+        )
+        assertFalse(repo.isMediaPendingUpload(liveMediaId))
+        assertTrue(sent.any { SyncProtocol.decode(it) is SyncMessage.ClipPush })
+    }
+
+    @Test
+    fun topItemImageDedupKeepsExistingBlobAndDeletesOrphanOrUpdatesPrunedBlob() {
+        val mediaDir = Files.createTempDirectory("clipbridge-dedup-test-").toFile()
+        try {
+            val store = LocalMediaStore(mediaDir, clockMs = { nowMs })
+            val mediaRepo = HistoryRepository(db, store)
+            val sent = mutableListOf<String>()
+            val sender: (String) -> Boolean = { sent.add(it); true }
+
+            val coordinator = AndroidSyncCoordinator(
+                localDeviceId = "phone-1",
+                deviceName = "Test Phone",
+                expectedPeerDeviceId = "laptop-1",
+                pairingSecretBase64 = secret,
+                historyRepository = mediaRepo,
+                echoSuppressor = EchoSuppressor(clockMs = { nowMs }),
+                clockMs = { nowMs },
+                mediaFileExists = { id -> store.getFile(id) != null },
+                deleteLocalMedia = { id -> store.delete(id) }
+            )
+            completeHandshake(coordinator, sender)
+            sent.clear()
+
+            val bytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+            val id1 = "10000000-0000-0000-0000-000000000001"
+            val hash = store.save(id1, "image/png", bytes).second
+
+            coordinator.handleLocalImage(
+                mediaId = id1,
+                mimeType = "image/png",
+                byteSize = bytes.size.toLong(),
+                width = 50,
+                height = 50,
+                sha256Hex = hash
+            )
+            assertNotNull(store.getFile(id1))
+            val firstRow = mediaRepo.getLatestItem()!!
+            assertEquals(id1, firstRow.mediaId)
+
+            // Dedup with existing blob intact: deletes newly staged orphan id2 and keeps id1.
+            val id2 = "20000000-0000-0000-0000-000000000002"
+            store.save(id2, "image/png", bytes, hash)
+            nowMs += 100L
+            coordinator.handleLocalImage(
+                mediaId = id2,
+                mimeType = "image/png",
+                byteSize = bytes.size.toLong(),
+                width = 50,
+                height = 50,
+                sha256Hex = hash,
+                forcePushFromHistory = true
+            )
+            assertNotNull(store.getFile(id1))
+            assertNull("Orphaned duplicate file id2 must be deleted", store.getFile(id2))
+            assertEquals(1, mediaRepo.search("", HistoryFilter.IMAGES).size)
+            assertEquals(id1, mediaRepo.getLatestItem()!!.mediaId)
+            val lastPush = SyncProtocol.decode(sent.last()) as SyncMessage.ClipPush
+            assertEquals(id1, lastPush.mediaId)
+
+            // Simulate old blob id1 pruned from disk while DB row persists; stage id3 and dedup.
+            assertTrue(store.delete(id1))
+            assertNull(store.getFile(id1))
+            val id3 = "30000000-0000-0000-0000-000000000003"
+            store.save(id3, "image/jpeg", bytes, hash)
+            nowMs += 100L
+            coordinator.handleLocalImage(
+                mediaId = id3,
+                mimeType = "image/jpeg",
+                byteSize = bytes.size.toLong(),
+                width = 64,
+                height = 64,
+                sha256Hex = hash,
+                forcePushFromHistory = true
+            )
+            assertNotNull("Newly staged replacement id3 must be kept when id1 was pruned", store.getFile(id3))
+            val updatedRow = mediaRepo.getLatestItem()!!
+            assertEquals(firstRow.id, updatedRow.id)
+            assertEquals(id3, updatedRow.mediaId)
+            assertEquals("image/jpeg", updatedRow.mimeType)
+            assertEquals(64, updatedRow.width)
+            val replacementPush = SyncProtocol.decode(sent.last()) as SyncMessage.ClipPush
+            assertEquals(id3, replacementPush.mediaId)
+        } finally {
+            mediaDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun inboundImageValidationRejectsInvalidByteSizeMimeAndContentHashWith4004() {
+        val sent = mutableListOf<String>()
+        val sender: (String) -> Boolean = { sent.add(it); true }
+        val coordinator = createCoordinator()
+        completeHandshake(coordinator, sender)
+
+        val validMediaId = "550e8400-e29b-41d4-a716-446655440099"
+        val validHash = "0123456789abcdef".repeat(4)
+
+        // clip_push: byteSize <= 0 -> 4004
+        assertProtocolError(ProtocolConstants.CLOSE_MALFORMED) {
+            coordinator.handleIncomingMessage(
+                SyncProtocol.encode(
+                    SyncMessage.ClipPush(
+                        id = "bad-size-0",
+                        seq = 1L,
+                        originDeviceId = "laptop-1",
+                        contentType = "image",
+                        persistInHistory = true,
+                        text = "",
+                        contentHash = validHash,
+                        createdAtMs = nowMs,
+                        mediaId = validMediaId,
+                        mimeType = "image/png",
+                        byteSize = 0L
+                    )
+                ),
+                sender
+            )
+        }
+
+        // clip_push: bad MIME ("image/jpg" or null or "application/pdf") -> 4004
+        for (badMime in listOf(null, "application/pdf", "image/jpg")) {
+            assertProtocolError(ProtocolConstants.CLOSE_MALFORMED) {
+                coordinator.handleIncomingMessage(
+                    SyncProtocol.encode(
+                        SyncMessage.ClipPush(
+                            id = "bad-mime",
+                            seq = 2L,
+                            originDeviceId = "laptop-1",
+                            contentType = "image",
+                            persistInHistory = true,
+                            text = "",
+                            contentHash = validHash,
+                            createdAtMs = nowMs,
+                            mediaId = validMediaId,
+                            mimeType = badMime,
+                            byteSize = 100L
+                        )
+                    ),
+                    sender
+                )
+            }
+        }
+
+        // clip_push: bad contentHash (short, non-hex, uppercase) -> 4004
+        for (badHash in listOf("abcdef", "g".repeat(64), "A".repeat(64))) {
+            assertProtocolError(ProtocolConstants.CLOSE_MALFORMED) {
+                coordinator.handleIncomingMessage(
+                    SyncProtocol.encode(
+                        SyncMessage.ClipPush(
+                            id = "bad-hash",
+                            seq = 3L,
+                            originDeviceId = "laptop-1",
+                            contentType = "image",
+                            persistInHistory = true,
+                            text = "",
+                            contentHash = badHash,
+                            createdAtMs = nowMs,
+                            mediaId = validMediaId,
+                            mimeType = "image/png",
+                            byteSize = 100L
+                        )
+                    ),
+                    sender
+                )
+            }
+        }
+
+        // history_batch: byteSize <= 0, bad MIME, bad contentHash -> 4004
+        assertProtocolError(ProtocolConstants.CLOSE_MALFORMED) {
+            coordinator.handleIncomingMessage(
+                SyncProtocol.encode(
+                    SyncMessage.HistoryBatch(
+                        listOf(
+                            WireHistoryItem(
+                                id = "hb-bad-size",
+                                originDeviceId = "laptop-1",
+                                seq = 4L,
+                                contentType = "image",
+                                text = "",
+                                contentHash = validHash,
+                                createdAtMs = nowMs,
+                                isPinned = false,
+                                mediaId = validMediaId,
+                                mimeType = "image/png",
+                                byteSize = 0L
+                            )
+                        )
+                    )
+                ),
+                sender
+            )
+        }
+        assertProtocolError(ProtocolConstants.CLOSE_MALFORMED) {
+            coordinator.handleIncomingMessage(
+                SyncProtocol.encode(
+                    SyncMessage.HistoryBatch(
+                        listOf(
+                            WireHistoryItem(
+                                id = "hb-bad-mime",
+                                originDeviceId = "laptop-1",
+                                seq = 5L,
+                                contentType = "image",
+                                text = "",
+                                contentHash = validHash,
+                                createdAtMs = nowMs,
+                                isPinned = false,
+                                mediaId = validMediaId,
+                                mimeType = "image/jpg",
+                                byteSize = 100L
+                            )
+                        )
+                    )
+                ),
+                sender
+            )
+        }
+        assertProtocolError(ProtocolConstants.CLOSE_MALFORMED) {
+            coordinator.handleIncomingMessage(
+                SyncProtocol.encode(
+                    SyncMessage.HistoryBatch(
+                        listOf(
+                            WireHistoryItem(
+                                id = "hb-bad-hash",
+                                originDeviceId = "laptop-1",
+                                seq = 6L,
+                                contentType = "image",
+                                text = "",
+                                contentHash = "BAD",
+                                createdAtMs = nowMs,
+                                isPinned = false,
+                                mediaId = validMediaId,
+                                mimeType = "image/webp",
+                                byteSize = 100L
+                            )
+                        )
+                    )
+                ),
+                sender
+            )
+        }
     }
 
     private fun createCoordinator(

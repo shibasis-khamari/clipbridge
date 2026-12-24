@@ -142,6 +142,7 @@ fun HistoryScreen(
     onReconnectNow: () -> Unit,
     onLoadDiagnostics: () -> Unit,
     onToggleAutoSendScreenshots: (Boolean) -> Unit = {},
+    onRequestMediaImages: () -> Unit = {},
     resolveMediaFile: (String?) -> File? = { null }
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -309,6 +310,23 @@ fun HistoryScreen(
                 }
             }
 
+            if (uiState.mediaImagesPartialAccess) {
+                Surface(
+                    color = Color(0xFFED6C02).copy(alpha = 0.14f),
+                    contentColor = Color(0xFFC65102),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onRequestMediaImages)
+                ) {
+                    Text(
+                        text = "Limited photo access — choose 'Allow all' for auto-screenshots",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
             // Search bar
             OutlinedTextField(
                 value = uiState.searchQuery,
@@ -461,6 +479,7 @@ fun HistoryScreen(
                                 item = item,
                                 isFromPhone = item.originDeviceId == uiState.phoneDeviceId,
                                 mediaFile = if (item.contentType == ContentType.IMAGE) resolveMediaFile(item.mediaId) else null,
+                                mediaRevision = uiState.mediaRevision,
                                 onClick = {
                                     val message = onItemClick(item)
                                     scope.launch {
@@ -551,6 +570,7 @@ private fun HistoryItemCard(
     item: ClipItem,
     isFromPhone: Boolean,
     mediaFile: File?,
+    mediaRevision: Long,
     onClick: () -> Unit,
     onOpenUrl: () -> Unit,
     onTogglePin: () -> Unit,
@@ -619,7 +639,11 @@ private fun HistoryItemCard(
             Spacer(modifier = Modifier.height(6.dp))
 
             if (item.contentType == ContentType.IMAGE) {
-                ImageHistoryPreview(item = item, mediaFile = mediaFile)
+                ImageHistoryPreview(
+                    item = item,
+                    mediaFile = mediaFile,
+                    mediaRevision = mediaRevision
+                )
             } else {
                 Text(
                     text = item.text,
@@ -678,15 +702,19 @@ private fun HistoryItemCard(
 @Composable
 private fun ImageHistoryPreview(
     item: ClipItem,
-    mediaFile: File?
+    mediaFile: File?,
+    mediaRevision: Long
 ) {
     val cacheKey = item.mediaId ?: item.id
-    var bitmap by remember(cacheKey, mediaFile?.absolutePath, mediaFile?.lastModified()) {
+    var bitmap by remember(item.mediaId, mediaRevision) {
         mutableStateOf(ThumbnailCache.get(cacheKey))
     }
 
-    LaunchedEffect(cacheKey, mediaFile?.absolutePath, mediaFile?.lastModified()) {
-        if (bitmap == null && mediaFile != null && mediaFile.exists()) {
+    LaunchedEffect(item.mediaId, mediaRevision, mediaFile?.absolutePath, mediaFile?.lastModified()) {
+        val cached = ThumbnailCache.get(cacheKey)
+        if (cached != null) {
+            bitmap = cached
+        } else if (mediaFile != null && mediaFile.exists()) {
             val decoded = withContext(Dispatchers.IO) {
                 decodeSampledBitmap(mediaFile)
             }

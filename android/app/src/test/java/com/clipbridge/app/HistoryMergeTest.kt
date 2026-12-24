@@ -505,6 +505,27 @@ class HistoryMergeTest {
             mediaRepo.applyClearUnpinned(6000L, "phone-1")
             assertNotNull(mediaStore.getFile(id2))
             assertNull(mediaStore.getFile(id3))
+
+            // Targeted clear preserves newer unpinned image, pending upload image, and recent orphan file.
+            val idNewer = "40000000-0000-0000-0000-000000000004"
+            val idPendingCleared = "50000000-0000-0000-0000-000000000005"
+            val idOrphan = "60000000-0000-0000-0000-000000000006"
+            val hashNewer = mediaStore.save(idNewer, "image/png", byteArrayOf(1, 3, 5)).second
+            val hashPending = mediaStore.save(idPendingCleared, "image/png", byteArrayOf(2, 4, 6)).second
+            mediaStore.save(idOrphan, "image/png", byteArrayOf(7, 7, 7))
+
+            mediaRepo.upsertItem(
+                ClipItem("img-4", "phone-1", 4L, ContentType.IMAGE, "", hashNewer, 9000L, false, false, null, 9000L, idNewer, "image/png", 3L, 100, 100)
+            )
+            mediaRepo.upsertItem(
+                ClipItem("img-5", "phone-1", 5L, ContentType.IMAGE, "", hashPending, 7000L, false, false, null, 7000L, idPendingCleared, "image/png", 3L, 100, 100)
+            )
+            mediaRepo.markMediaPendingUpload(idPendingCleared, "img-5")
+
+            mediaRepo.applyClearUnpinned(8000L, "phone-1")
+            assertNotNull("Newer image after watermark must remain", mediaStore.getFile(idNewer))
+            assertNotNull("Pending upload image must remain protected on disk", mediaStore.getFile(idPendingCleared))
+            assertNotNull("Recent unreferenced orphan must not be deleted by targeted clear", mediaStore.getFile(idOrphan))
         } finally {
             mediaDir.deleteRecursively()
         }

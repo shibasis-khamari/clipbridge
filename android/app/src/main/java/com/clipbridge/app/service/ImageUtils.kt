@@ -25,6 +25,7 @@ data class PreparedImage(
 object ImageUtils {
     private const val MAX_RAW_READ_BYTES = 50 * 1024 * 1024 // Guard against huge malicious streams
     private const val MAX_RESIZE_LONG_EDGE_PX = 2560
+    private const val WEBP_PNG_MAX_BYTES = 4 * 1024 * 1024
     private const val JPEG_QUALITY_STEP_INITIAL = 88
     private const val JPEG_QUALITY_MIN = 60
 
@@ -119,12 +120,17 @@ object ImageUtils {
     }
 
     /**
-     * Validates MIME type and downscales/compresses ONLY when [rawBytes] exceeds 15 MB.
+     * Validates MIME type, transcodes WebP sources to PNG (or JPEG q=88 if > 4 MB) for
+     * Windows clipboard/WIC compatibility, and downscales/compresses when > 15 MB.
      */
     fun prepareFromBytes(rawBytes: ByteArray, declaredMime: String? = null): PreparedImage? {
         if (rawBytes.isEmpty()) return null
 
         var mime = detectMimeType(rawBytes, declaredMime)
+        if (mime == "image/webp") {
+            return transcodeWebp(rawBytes)
+        }
+
         var bytes = rawBytes
         var (width, height) = decodeDimensions(bytes)
 
@@ -149,7 +155,40 @@ object ImageUtils {
         )
     }
 
-    private fun compressToFitLimit(rawBytes: ByteArray): PreparedImage? {
+    private fun transcodeWebp(rawBytes: ByteArray): PreparedImage? {
+        val decoded = decodeSampledBitmap(rawBytes) ?: return null
+        val scaled = scaleDownIfNeeded(decoded, MAX_RESIZE_LONG_EDGE_PX)
+        return try {
+            transcodeBitmapForWindows(scaled)
+        } finally {
+            if (scaled !== decoded) {
+                scaled.recycle()
+            }
+            decoded.recycle()
+        }
+    }
+
+    internal fun transcodeBitmapForWindows(
+        bitmap: Bitmap,
+        maxPngBytes: Int = WEBP_PNG_MAX_BYTES
+    ): PreparedImage? {
+        val pngOut = ByteArrayOutputStream()
+        if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, pngOut)) {
+            val pngBytes = pngOut.toByteArray()
+            if (pngBytes.isNotEmpty() && pngBytes.size <= maxPngBytes) {
+                return PreparedImage(
+                    bytes = pngBytes,
+                    mimeType = "image/png",
+                    sha256Hex = LocalMediaStore.sha256Hex(pngBytes),
+                    width = bitmap.width,
+                    height = bitmap.height
+                )
+            }
+        }
+        return encodeJpegToFitLimit(bitmap)
+    }
+
+    private fun decodeSampledBitmap(rawBytes: ByteArray): Bitmap? {
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
         if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
@@ -163,32 +202,41 @@ object ImageUtils {
         }
 
         val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
+        return BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+    }
+
+    private fun compressToFitLimit(rawBytes: ByteArray): PreparedImage? {
+        val decoded = decodeSampledBitmap(rawBytes) ?: return null
         val scaled = scaleDownIfNeeded(decoded, MAX_RESIZE_LONG_EDGE_PX)
-        try {
-            var quality = JPEG_QUALITY_STEP_INITIAL
-            while (quality >= JPEG_QUALITY_MIN) {
-                val out = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
-                val jpegBytes = out.toByteArray()
-                if (jpegBytes.size <= LocalMediaStore.MAX_IMAGE_BYTES) {
-                    return PreparedImage(
-                        bytes = jpegBytes,
-                        mimeType = "image/jpeg",
-                        sha256Hex = LocalMediaStore.sha256Hex(jpegBytes),
-                        width = scaled.width,
-                        height = scaled.height
-                    )
-                }
-                quality -= 10
-            }
-            return null
+        return try {
+            encodeJpegToFitLimit(scaled)
         } finally {
             if (scaled !== decoded) {
                 scaled.recycle()
             }
             decoded.recycle()
         }
+    }
+
+    private fun encodeJpegToFitLimit(bitmap: Bitmap): PreparedImage? {
+        var quality = JPEG_QUALITY_STEP_INITIAL
+        while (quality >= JPEG_QUALITY_MIN) {
+            val out = ByteArrayOutputStream()
+            if (bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
+                val jpegBytes = out.toByteArray()
+                if (jpegBytes.isNotEmpty() && jpegBytes.size <= LocalMediaStore.MAX_IMAGE_BYTES) {
+                    return PreparedImage(
+                        bytes = jpegBytes,
+                        mimeType = "image/jpeg",
+                        sha256Hex = LocalMediaStore.sha256Hex(jpegBytes),
+                        width = bitmap.width,
+                        height = bitmap.height
+                    )
+                }
+            }
+            quality -= 10
+        }
+        return null
     }
 
     private fun scaleDownIfNeeded(bitmap: Bitmap, maxLongEdge: Int): Bitmap {

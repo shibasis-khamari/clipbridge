@@ -40,6 +40,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -136,6 +138,8 @@ class ClipBridgeService : Service() {
 
     private var connectionLoopJob: Job? = null
     private var pruneLoopJob: Job? = null
+    private var pendingUploadFlushJob: Job? = null
+    private val mediaUploadMutex = Mutex()
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -187,7 +191,7 @@ class ClipBridgeService : Service() {
         log = DiagnosticLog(File(filesDir, "clipbridge.log"))
         securePrefs = SecurePrefs(this)
         historyDatabase = HistoryDatabase.getInstance(this)
-        mediaStore = LocalMediaStore(File(filesDir, "media"))
+        mediaStore = LocalMediaStore.getInstance(this)
         historyRepository = HistoryRepository(historyDatabase, mediaStore)
         echoSuppressor = EchoSuppressor(clockMs = System::currentTimeMillis)
         notificationHelper = NotificationHelper(this)
@@ -557,6 +561,7 @@ class ClipBridgeService : Service() {
         }
         connectionLoopJob?.cancel()
         pruneLoopJob?.cancel()
+        pendingUploadFlushJob?.cancel()
         closeActiveWebSocket(NORMAL_CLOSE_CODE, "Service destroyed")
         unregisterNetworkCallback()
         try {
@@ -575,6 +580,7 @@ class ClipBridgeService : Service() {
         // Shared process-wide Room singleton remains open for the UI; just cancel service coroutines.
         serviceScope.cancel()
         try {
+            okHttpClient.dispatcher.cancelAll()
             okHttpClient.dispatcher.executorService.shutdown()
             okHttpClient.connectionPool.evictAll()
         } catch (_: Exception) {
@@ -684,16 +690,30 @@ class ClipBridgeService : Service() {
                             onUploaded(false)
                             return@launch
                         }
-                        val uploaded = mediaHttpClient.uploadMedia(
-                            payload = activePayload,
-                            phoneDeviceId = phoneDeviceId,
-                            mediaId = mediaId,
-                            mimeType = item.mimeType ?: "image/png",
-                            bytes = bytes,
-                            sha256Hex = item.contentHash
-                        )
+                        val uploaded = mediaUploadMutex.withLock {
+                            if (isDestroying.get() || !isCurrentCoordinator(created)) {
+                                false
+                            } else {
+                                mediaHttpClient.uploadMedia(
+                                    payload = activePayload,
+                                    phoneDeviceId = phoneDeviceId,
+                                    mediaId = mediaId,
+                                    mimeType = item.mimeType ?: "image/png",
+                                    bytes = bytes,
+                                    sha256Hex = item.contentHash
+                                )
+                            }
+                        }
+                        if (uploaded) {
+                            created?.onMediaUploadCompleted(mediaId)
+                        }
                         onUploaded(uploaded)
                     }
+                },
+                mediaFileExists = { id -> mediaStore.getFile(id) != null },
+                deleteLocalMedia = { id -> mediaStore.delete(id) },
+                onPendingMediaUploadsAvailable = {
+                    created?.let { launchPendingUploadFlush(it) }
                 },
                 onTooLargeSkipped = { message ->
                     if (isCurrentCoordinator(created)) {
@@ -719,6 +739,76 @@ class ClipBridgeService : Service() {
             coordinator = created
         }
         previous?.detach()
+    }
+
+    private fun launchPendingUploadFlush(targetCoordinator: AndroidSyncCoordinator) {
+        pendingUploadFlushJob?.cancel()
+        pendingUploadFlushJob = serviceScope.launch {
+            val activePayload = pairingPayload ?: return@launch
+            val phoneDeviceId = securePrefs.getOrCreatePhoneDeviceId()
+            val pendingIds = historyRepository.getPendingUploadMediaIds()
+            if (pendingIds.isEmpty()) {
+                return@launch
+            }
+
+            val itemsByOrder = pendingIds.mapNotNull { mediaId ->
+                val item = historyRepository.getActiveByMediaId(mediaId)
+                if (item == null) {
+                    targetCoordinator.onMediaUploadCompleted(mediaId)
+                    null
+                } else {
+                    mediaId to item
+                }
+            }.sortedBy { it.second.seq }
+
+            for ((mediaId, item) in itemsByOrder) {
+                if (isDestroying.get() ||
+                    !isCurrentCoordinator(targetCoordinator) ||
+                    !targetCoordinator.isAuthenticated
+                ) {
+                    return@launch
+                }
+
+                val uploadedOrSkipped = mediaUploadMutex.withLock {
+                    if (isDestroying.get() ||
+                        !isCurrentCoordinator(targetCoordinator) ||
+                        !targetCoordinator.isAuthenticated
+                    ) {
+                        return@withLock false
+                    }
+                    if (!historyRepository.isMediaPendingUpload(mediaId)) {
+                        targetCoordinator.resumeCatchUpAfterPendingUpload()
+                        return@withLock true
+                    }
+                    val bytes = mediaStore.readBytes(mediaId)
+                    if (bytes == null) {
+                        log.warn("Missing local media file for pending upload '$mediaId'; clearing pending flag.")
+                        targetCoordinator.onMediaUploadCompleted(mediaId)
+                        targetCoordinator.resumeCatchUpAfterPendingUpload()
+                        return@withLock true
+                    }
+                    val uploaded = mediaHttpClient.uploadMedia(
+                        payload = activePayload,
+                        phoneDeviceId = phoneDeviceId,
+                        mediaId = mediaId,
+                        mimeType = item.mimeType ?: "image/png",
+                        bytes = bytes,
+                        sha256Hex = item.contentHash
+                    )
+                    if (!uploaded) {
+                        return@withLock false
+                    }
+                    targetCoordinator.onMediaUploadCompleted(mediaId)
+                    targetCoordinator.resumeCatchUpAfterPendingUpload()
+                    true
+                }
+
+                if (!uploadedOrSkipped) {
+                    log.warn("Pending media upload halted at '$mediaId'; will retry on next reconnect.")
+                    return@launch
+                }
+            }
+        }
     }
 
     private fun isCurrentCoordinator(candidate: AndroidSyncCoordinator?): Boolean {
@@ -912,6 +1002,7 @@ class ClipBridgeService : Service() {
         try {
             closed.await()
         } finally {
+            pendingUploadFlushJob?.cancel()
             inboundQueue.close()
             processorJob.cancel()
             if (activeWebSocket === socket) {

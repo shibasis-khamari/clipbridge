@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.provider.MediaStore
@@ -45,17 +46,9 @@ class ScreenshotWatcher(
 
     fun isRunning(): Boolean = synchronized(gate) { running }
 
-    fun hasPermission(): Boolean {
-        val fullGranted = ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.READ_MEDIA_IMAGES
-        ) == PackageManager.PERMISSION_GRANTED
-        if (fullGranted) return true
-        return ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
-        ) == PackageManager.PERMISSION_GRANTED
-    }
+    fun hasPermission(): Boolean = hasPermission(appContext)
+
+    fun hasPartialAccessOnly(): Boolean = hasPartialAccessOnly(appContext)
 
     fun start() {
         synchronized(gate) {
@@ -205,6 +198,20 @@ class ScreenshotWatcher(
     companion object {
         private const val MAX_SEEN_ENTRIES = 256
         private const val MAX_SCAN_BATCH = 5
+
+        fun hasPermission(context: Context): Boolean =
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_MEDIA_IMAGES
+            ) == PackageManager.PERMISSION_GRANTED
+
+        fun hasPartialAccessOnly(context: Context): Boolean =
+            Build.VERSION.SDK_INT >= 34 &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+                ) == PackageManager.PERMISSION_GRANTED &&
+                !hasPermission(context)
 
         fun isScreenshotRow(displayName: String, relativePath: String): Boolean =
             relativePath.contains("Screenshots", ignoreCase = true) ||

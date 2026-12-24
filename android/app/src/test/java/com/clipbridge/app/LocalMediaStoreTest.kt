@@ -109,7 +109,7 @@ class LocalMediaStoreTest {
 
         nowMs = 100L * dayMs
         store.save(idPinnedOld, "image/png", chunk100)
-        store.save(idExpired, "image/jpg", chunk100b)
+        store.save(idExpired, "image/jpeg", chunk100b)
 
         nowMs = 135L * dayMs
         store.save(idOldest, "image/webp", chunk100)
@@ -135,14 +135,72 @@ class LocalMediaStoreTest {
     }
 
     @Test
-    fun deleteUnreferencedRemovesOnlyOrphans() {
+    fun deleteUnreferencedHonorsTenMinuteGraceWindowAndProtectedIds() {
         val keepId = "10000000-0000-0000-0000-000000000001"
         val orphanId = "20000000-0000-0000-0000-000000000002"
+        val pendingId = "30000000-0000-0000-0000-000000000003"
         store.save(keepId, "image/png", byteArrayOf(1, 2, 3))
         store.save(orphanId, "image/jpeg", byteArrayOf(4, 5, 6))
+        store.save(pendingId, "image/png", byteArrayOf(7, 8, 9))
 
-        assertEquals(1, store.deleteUnreferenced(setOf(keepId)))
+        // Within 10-minute grace window: orphan must NOT be deleted.
+        assertEquals(
+            0,
+            store.deleteUnreferenced(
+                referencedMediaIds = setOf(keepId),
+                nowMs = nowMs + LocalMediaStore.ORPHAN_GRACE_MS - 1L,
+                protectedMediaIds = setOf(pendingId)
+            )
+        )
+        assertNotNull(store.getFile(orphanId))
+        assertNotNull(store.getFile(pendingId))
+
+        // At >= 10-minute grace window: unreferenced non-protected orphan IS deleted; pendingId is protected.
+        val revBefore = store.mediaRevision.value
+        assertEquals(
+            1,
+            store.deleteUnreferenced(
+                referencedMediaIds = setOf(keepId),
+                nowMs = nowMs + LocalMediaStore.ORPHAN_GRACE_MS,
+                protectedMediaIds = setOf(pendingId)
+            )
+        )
+        assertEquals(revBefore + 1L, store.mediaRevision.value)
         assertNotNull(store.getFile(keepId))
         assertNull(store.getFile(orphanId))
+        assertNotNull(store.getFile(pendingId))
+    }
+
+    @Test
+    fun mediaRevisionIncrementsOnSaveAndDeleteAndMimeNormalizationMatchesWindows() {
+        assertEquals(0L, store.mediaRevision.value)
+        val id = "40000000-0000-0000-0000-000000000004"
+
+        store.save(id, " image/png ; charset=utf-8 ", byteArrayOf(1, 2, 3))
+        assertEquals(1L, store.mediaRevision.value)
+
+        // Overwrite same mediaId updates revision and leaves no .tmp file.
+        store.save(id, "IMAGE/JPEG; quality=88", byteArrayOf(4, 5, 6))
+        assertEquals(2L, store.mediaRevision.value)
+        assertFalse(File(tempDir, "$id.jpg.tmp").exists())
+        assertNull(File(tempDir, "$id.png").takeIf { it.exists() })
+
+        assertTrue(store.delete(id))
+        assertEquals(3L, store.mediaRevision.value)
+        assertFalse(store.delete(id))
+        assertEquals(3L, store.mediaRevision.value)
+
+        assertEquals("image/png", LocalMediaStore.normalizeMimeType("  image/png ; charset=utf-8 "))
+        assertEquals("image/jpeg", LocalMediaStore.normalizeMimeType("IMAGE/JPEG;foo=bar"))
+        assertEquals("image/webp", LocalMediaStore.normalizeMimeType("image/webp"))
+        assertNull(LocalMediaStore.normalizeMimeType("image/jpg"))
+        assertNull(LocalMediaStore.normalizeMimeType("  "))
+
+        try {
+            store.save(id, "image/jpg", byteArrayOf(1, 2))
+            fail("Expected image/jpg to be rejected")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
     }
 }

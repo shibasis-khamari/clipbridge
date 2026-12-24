@@ -10,11 +10,14 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
 import com.clipbridge.app.core.ClassifyResultKind
 import com.clipbridge.app.core.TextClassifier
 import com.clipbridge.app.data.LocalMediaStore
 import com.clipbridge.app.service.ImageUtils
-import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
@@ -78,15 +81,15 @@ class ShareCaptureActivity : ComponentActivity() {
     }
 
     private fun captureAndForward() {
-        try {
-            val incomingIntent = intent
-            if (incomingIntent?.action == Intent.ACTION_SEND &&
-                incomingIntent.type?.startsWith("image/") == true
-            ) {
-                captureAndForwardImage(incomingIntent)
-                return
-            }
+        val incomingIntent = intent
+        if (incomingIntent?.action == Intent.ACTION_SEND &&
+            incomingIntent.type?.startsWith("image/", ignoreCase = true) == true
+        ) {
+            captureAndForwardImage(incomingIntent)
+            return
+        }
 
+        try {
             val rawText = if (incomingIntent?.action == Intent.ACTION_SEND) {
                 extractSharedText(incomingIntent)
             } else {
@@ -125,36 +128,39 @@ class ShareCaptureActivity : ComponentActivity() {
 
         if (uri == null) {
             showToast("No image to send")
+            finish()
             return
         }
 
-        val prepared = ImageUtils.prepareFromUri(contentResolver, uri)
-        if (prepared == null) {
-            showToast("Image is unsupported or too large")
-            return
-        }
-
-        val mediaId = UUID.randomUUID().toString()
-        try {
-            val mediaStore = LocalMediaStore(File(filesDir, "media"))
-            mediaStore.save(mediaId, prepared.mimeType, prepared.bytes, prepared.sha256Hex)
-        } catch (_: Exception) {
-            showToast("Could not save image")
-            return
-        }
-
-        val serviceIntent = ClipBridgeIntentActions.buildSendImageIntent(
-            context = this,
-            mediaId = mediaId,
-            mimeType = prepared.mimeType,
-            sha256Hex = prepared.sha256Hex,
-            width = prepared.width,
-            height = prepared.height
-        )
-        if (startServiceSafely(serviceIntent)) {
-            showToast("Sending image to laptop")
-        } else {
-            showToast("Could not send image")
+        lifecycleScope.launch {
+            try {
+                val serviceIntent = withContext(Dispatchers.IO) {
+                    val prepared = ImageUtils.prepareFromUri(contentResolver, uri)
+                        ?: return@withContext null
+                    val mediaId = UUID.randomUUID().toString()
+                    val mediaStore = LocalMediaStore.getInstance(applicationContext)
+                    mediaStore.save(mediaId, prepared.mimeType, prepared.bytes, prepared.sha256Hex)
+                    ClipBridgeIntentActions.buildSendImageIntent(
+                        context = applicationContext,
+                        mediaId = mediaId,
+                        mimeType = prepared.mimeType,
+                        sha256Hex = prepared.sha256Hex,
+                        width = prepared.width,
+                        height = prepared.height
+                    )
+                }
+                if (serviceIntent == null) {
+                    showToast("Image is unsupported or too large")
+                } else if (startServiceSafely(serviceIntent)) {
+                    showToast("Sending image to laptop")
+                } else {
+                    showToast("Could not send image")
+                }
+            } catch (_: Exception) {
+                showToast("Could not save image")
+            } finally {
+                finish()
+            }
         }
     }
 

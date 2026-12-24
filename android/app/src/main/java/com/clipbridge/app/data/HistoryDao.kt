@@ -52,6 +52,28 @@ interface HistoryDao {
     @Query(
         """
         UPDATE items
+        SET media_id = :mediaId,
+            mime_type = :mimeType,
+            byte_size = :byteSize,
+            width = :width,
+            height = :height,
+            updated_at_ms = MAX(updated_at_ms, :updatedAtMs)
+        WHERE id = :id AND is_deleted = 0
+        """
+    )
+    fun updateItemMedia(
+        id: String,
+        mediaId: String,
+        mimeType: String,
+        byteSize: Long,
+        width: Int,
+        height: Int,
+        updatedAtMs: Long
+    ): Int
+
+    @Query(
+        """
+        UPDATE items
         SET is_pinned = :isPinned,
             updated_at_ms = :updatedAtMs
         WHERE id = :id AND is_deleted = 0
@@ -163,6 +185,29 @@ interface HistoryDao {
 
     @Query(
         """
+        SELECT DISTINCT media_id FROM items
+        WHERE is_deleted = 0
+          AND is_pinned = 0
+          AND created_at_ms <= :clearedBeforeMs
+          AND media_id IS NOT NULL
+          AND media_id != ''
+        """
+    )
+    fun getUnpinnedMediaIdsAtOrBefore(clearedBeforeMs: Long): List<String>
+
+    @Query(
+        """
+        SELECT * FROM items
+        WHERE is_deleted = 0
+          AND media_id = :mediaId
+        ORDER BY seq DESC
+        LIMIT 1
+        """
+    )
+    fun getActiveByMediaId(mediaId: String): ItemEntity?
+
+    @Query(
+        """
         SELECT COUNT(*) FROM items
         WHERE is_deleted = 0
           AND media_id = :mediaId
@@ -217,4 +262,10 @@ interface HistoryDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun putLocalMeta(entity: LocalMetaEntity)
+
+    @Query("DELETE FROM local_meta WHERE key = :key")
+    fun deleteLocalMeta(key: String): Int
+
+    @Query("SELECT key FROM local_meta WHERE SUBSTR(key, 1, 15) = 'pending_upload:'")
+    fun getPendingUploadMetaKeys(): List<String>
 }

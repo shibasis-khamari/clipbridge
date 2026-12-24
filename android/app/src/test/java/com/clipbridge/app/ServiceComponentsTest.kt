@@ -1,5 +1,6 @@
 package com.clipbridge.app
 
+import android.Manifest
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
@@ -8,10 +9,12 @@ import android.content.pm.ApplicationInfo
 import androidx.test.core.app.ApplicationProvider
 import com.clipbridge.app.core.ConnectionStatus
 import com.clipbridge.app.core.TextClassifier
+import com.clipbridge.app.service.AndroidSyncCoordinator
 import com.clipbridge.app.service.BootReceiver
 import com.clipbridge.app.service.ClipBridgeService
 import com.clipbridge.app.service.CopyFallbackStore
 import com.clipbridge.app.service.NotificationHelper
+import com.clipbridge.app.service.ScreenshotWatcher
 import com.clipbridge.app.service.ServiceUiState
 import com.clipbridge.app.service.TailscaleDetector
 import org.junit.Assert.assertEquals
@@ -189,5 +192,42 @@ class ServiceComponentsTest {
         assertNotNull(started)
         assertEquals(ClipBridgeService::class.java.name, started.component?.className)
         assertEquals(ClipBridgeService.ACTION_START, started.action)
+    }
+
+    @Test
+    fun showSkippedTooLargeNotificationUsesDistinctTitlesForImageAndText() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val helper = NotificationHelper(app)
+        helper.createChannels()
+        val nm = app.getSystemService(NotificationManager::class.java)
+
+        helper.showSkippedTooLargeNotification(AndroidSyncCoordinator.NOTICE_TOO_LARGE_TEXT)
+        val textNotif = shadowOf(nm).getNotification(NotificationHelper.NOTIFICATION_ID_TOO_LARGE)
+        assertEquals("Skipped >512 KB copy", textNotif.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+
+        helper.showSkippedTooLargeNotification(AndroidSyncCoordinator.NOTICE_TOO_LARGE_IMAGE)
+        val imageNotif = shadowOf(nm).getNotification(NotificationHelper.NOTIFICATION_ID_TOO_LARGE)
+        assertEquals("Skipped oversized image", imageNotif.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+    }
+
+    @Test
+    fun screenshotWatcherPermissionRejectsPartialVisualUserSelectedAccess() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val shadowApp = shadowOf(app)
+
+        shadowApp.denyPermissions(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+        )
+        assertFalse(ScreenshotWatcher.hasPermission(app))
+        assertFalse(ScreenshotWatcher.hasPartialAccessOnly(app))
+
+        shadowApp.grantPermissions(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        assertFalse(ScreenshotWatcher.hasPermission(app))
+        assertTrue(ScreenshotWatcher.hasPartialAccessOnly(app))
+
+        shadowApp.grantPermissions(Manifest.permission.READ_MEDIA_IMAGES)
+        assertTrue(ScreenshotWatcher.hasPermission(app))
+        assertFalse(ScreenshotWatcher.hasPartialAccessOnly(app))
     }
 }

@@ -26,6 +26,7 @@ import com.clipbridge.app.data.SecurePrefs
 import com.clipbridge.app.service.ClipBridgeService
 import com.clipbridge.app.service.ClipBridgeStateHolder
 import com.clipbridge.app.service.NotificationHelper
+import com.clipbridge.app.service.ScreenshotWatcher
 import com.clipbridge.app.service.ServiceUiState
 import com.clipbridge.app.service.TailscaleDetector
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +78,7 @@ data class ChecklistState(
     val batteryOptIgnored: Boolean = false,
     val notificationsGranted: Boolean = false,
     val mediaImagesPermissionGranted: Boolean = false,
+    val mediaImagesPartialAccess: Boolean = false,
     val onboardingDone: Boolean = false
 )
 
@@ -95,6 +97,8 @@ data class MainUiState(
     val diagnosticLines: List<String> = emptyList(),
     val autoSendScreenshots: Boolean = true,
     val mediaImagesPermissionGranted: Boolean = false,
+    val mediaImagesPartialAccess: Boolean = false,
+    val mediaRevision: Long = 0L,
     val currentScreen: AppScreen = AppScreen.ONBOARDING,
     val scannerReturnScreen: AppScreen = AppScreen.ONBOARDING
 )
@@ -208,7 +212,7 @@ class MainViewModel(
 
     private val appContext: Context = application.applicationContext
     private val securePrefs = SecurePrefs(appContext)
-    private val mediaStore = LocalMediaStore(File(appContext.filesDir, "media"))
+    private val mediaStore = LocalMediaStore.getInstance(appContext)
     private val historyRepository = HistoryRepository(HistoryDatabase.getInstance(appContext), mediaStore)
 
     private val searchQueryFlow = MutableStateFlow("")
@@ -235,6 +239,7 @@ class MainViewModel(
         val pairingError: String?,
         val diagnosticLines: List<String>,
         val autoSendScreenshots: Boolean,
+        val mediaRevision: Long,
         val currentScreen: AppScreen,
         val scannerReturnScreen: AppScreen
     )
@@ -245,6 +250,7 @@ class MainViewModel(
         pairingErrorFlow,
         diagnosticLinesFlow,
         autoSendScreenshotsFlow,
+        mediaStore.mediaRevision,
         screenFlow,
         scannerReturnFlow
     ) { values ->
@@ -255,8 +261,9 @@ class MainViewModel(
             pairingError = values[2] as String?,
             diagnosticLines = values[3] as List<String>,
             autoSendScreenshots = values[4] as Boolean,
-            currentScreen = values[5] as AppScreen,
-            scannerReturnScreen = values[6] as AppScreen
+            mediaRevision = values[5] as Long,
+            currentScreen = values[6] as AppScreen,
+            scannerReturnScreen = values[7] as AppScreen
         )
     }
 
@@ -279,6 +286,8 @@ class MainViewModel(
             diagnosticLines = meta.diagnosticLines,
             autoSendScreenshots = meta.autoSendScreenshots,
             mediaImagesPermissionGranted = meta.checklist.mediaImagesPermissionGranted,
+            mediaImagesPartialAccess = meta.checklist.mediaImagesPartialAccess,
+            mediaRevision = meta.mediaRevision,
             currentScreen = meta.currentScreen,
             scannerReturnScreen = meta.scannerReturnScreen
         )
@@ -341,13 +350,8 @@ class MainViewModel(
             Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED
 
-        val mediaImagesGranted = ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.READ_MEDIA_IMAGES
-        ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
-        ) == PackageManager.PERMISSION_GRANTED
+        val mediaImagesGranted = ScreenshotWatcher.hasPermission(appContext)
+        val mediaImagesPartial = ScreenshotWatcher.hasPartialAccessOnly(appContext)
 
         autoSendScreenshotsFlow.value = securePrefs.autoSendScreenshots
 
@@ -361,6 +365,7 @@ class MainViewModel(
             batteryOptIgnored = batteryOptIgnored,
             notificationsGranted = notificationsGranted,
             mediaImagesPermissionGranted = mediaImagesGranted,
+            mediaImagesPartialAccess = mediaImagesPartial,
             onboardingDone = securePrefs.isOnboardingDone
         )
     }
