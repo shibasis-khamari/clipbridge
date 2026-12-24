@@ -8,16 +8,17 @@ namespace ClipBridge.App;
 
 /// <summary>
 /// Event-driven Win32 clipboard watcher using a hidden message-only window and <c>AddClipboardFormatListener</c>.
-/// Reads <c>CF_UNICODETEXT</c> only (never clears peer clipboard on images/files/empty), does not filter
-/// <c>ExcludeClipboardContentFromMonitorProcessing</c>, and performs writes on a dedicated STA thread
-/// with 5 retries (<c>10, 20, 40, 60, 80</c> ms backoff).
+/// Reads and writes <c>CF_UNICODETEXT</c> directly via Win32 clipboard APIs (never clears peer clipboard
+/// on images/files/empty), does not filter <c>ExcludeClipboardContentFromMonitorProcessing</c>, and performs
+/// writes on a dedicated STA thread with retries on lock contention.
 /// </summary>
 public sealed class Win32ClipboardWatcher : IDisposable
 {
     private const int WmClipboardUpdate = 0x031D;
     private const uint CfUnicodeText = 13;
+    private const uint GmemMoveable = 0x0002;
     private static readonly IntPtr HwndMessage = new(-3);
-    private static readonly int[] RetryDelaysMs = [10, 20, 40, 60, 80];
+    private static readonly int[] RetryDelaysMs = [10, 20, 30, 50, 75, 100, 125, 150, 200, 250];
     private const int MaxReadChars = 4 * 1024 * 1024; // 8 MiB UTF-16 safety cap before TextClassifier enforces 512 KiB.
 
     private readonly DiagnosticLog? _log;
@@ -26,6 +27,7 @@ public sealed class Win32ClipboardWatcher : IDisposable
     private readonly CancellationTokenSource _disposeCts = new();
 
     private HwndSource? _hwndSource;
+    private IntPtr _hwnd;
     private bool _listenerAdded;
     private long _readGeneration;
     private bool _disposed;
@@ -73,9 +75,10 @@ public sealed class Win32ClipboardWatcher : IDisposable
         };
 
         _hwndSource = new HwndSource(parameters);
+        _hwnd = _hwndSource.Handle;
         _hwndSource.AddHook(WndProc);
 
-        _listenerAdded = AddClipboardFormatListener(_hwndSource.Handle);
+        _listenerAdded = AddClipboardFormatListener(_hwnd);
         if (!_listenerAdded)
         {
             _log?.Warn($"AddClipboardFormatListener failed with Win32 error {Marshal.GetLastWin32Error()}.");
@@ -141,6 +144,7 @@ public sealed class Win32ClipboardWatcher : IDisposable
             _hwndSource.RemoveHook(WndProc);
             _hwndSource.Dispose();
             _hwndSource = null;
+            _hwnd = IntPtr.Zero;
         }
 
         _writeQueue.CompleteAdding();
@@ -245,7 +249,7 @@ public sealed class Win32ClipboardWatcher : IDisposable
             return ReadOutcome.NotTextOrEmpty;
         }
 
-        var owner = _hwndSource?.Handle ?? IntPtr.Zero;
+        var owner = _hwnd;
         if (!OpenClipboard(owner))
         {
             return ReadOutcome.Locked;
@@ -323,28 +327,109 @@ public sealed class Win32ClipboardWatcher : IDisposable
 
     private bool WriteTextWithRetries(string text)
     {
+        // Convert normalized LF to Windows CRLF so Notepad and native controls preserve line breaks.
+        var winText = text.Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace("\r", "\n", StringComparison.Ordinal)
+            .Replace("\n", "\r\n", StringComparison.Ordinal);
+
+        var charBytes = (winText.Length + 1) * sizeof(char);
+
         for (var attempt = 0; attempt <= RetryDelaysMs.Length; attempt++)
         {
-            try
+            if (_disposed)
             {
-                Clipboard.SetText(text, TextDataFormat.UnicodeText);
-                return true;
+                return false;
             }
-            catch (ExternalException ex)
+
+            // Use direct Win32 OpenClipboard/SetClipboardData with IntPtr.Zero owner (safe on background
+            // STA thread without OLE message pump, avoids WPF Clipboard.SetText 0x800401D0 errors).
+            if (!OpenClipboard(IntPtr.Zero))
             {
+                var err = Marshal.GetLastWin32Error();
                 if (attempt == RetryDelaysMs.Length)
                 {
-                    _log?.Warn($"Clipboard write failed after {RetryDelaysMs.Length} retries ({ex.GetType().Name}: 0x{ex.ErrorCode:X8}).");
+                    var holder = GetOpenClipboardWindow();
+                    _ = GetWindowThreadProcessId(holder, out var holderPid);
+                    _log?.Warn($"Clipboard OpenClipboard failed after {RetryDelaysMs.Length} retries (win32={err}, holderHwnd=0x{holder:X}, holderPid={holderPid}).");
                     return false;
                 }
 
                 Thread.Sleep(RetryDelaysMs[attempt]);
+                continue;
+            }
+
+            IntPtr hMem = IntPtr.Zero;
+            var ownershipTransferred = false;
+            try
+            {
+                if (!EmptyClipboard())
+                {
+                    var err = Marshal.GetLastWin32Error();
+                    if (attempt == RetryDelaysMs.Length)
+                    {
+                        _log?.Warn($"EmptyClipboard failed (win32={err}).");
+                        return false;
+                    }
+                }
+                else
+                {
+                    hMem = GlobalAlloc(GmemMoveable, (UIntPtr)charBytes);
+                    if (hMem == IntPtr.Zero)
+                    {
+                        _log?.Warn($"GlobalAlloc failed for clipboard write ({charBytes} bytes, win32={Marshal.GetLastWin32Error()}).");
+                        return false;
+                    }
+
+                    var ptr = GlobalLock(hMem);
+                    if (ptr == IntPtr.Zero)
+                    {
+                        _log?.Warn($"GlobalLock failed for clipboard write (win32={Marshal.GetLastWin32Error()}).");
+                        return false;
+                    }
+
+                    try
+                    {
+                        var chars = winText.ToCharArray();
+                        Marshal.Copy(chars, 0, ptr, chars.Length);
+                        Marshal.WriteInt16(ptr, chars.Length * sizeof(char), 0);
+                    }
+                    finally
+                    {
+                        _ = GlobalUnlock(hMem);
+                    }
+
+                    if (SetClipboardData(CfUnicodeText, hMem) == IntPtr.Zero)
+                    {
+                        var err = Marshal.GetLastWin32Error();
+                        _log?.Warn($"SetClipboardData failed (win32={err}).");
+                        if (attempt == RetryDelaysMs.Length)
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        ownershipTransferred = true;
+                        return true;
+                    }
+                }
             }
             catch (Exception ex)
             {
                 _log?.Warn($"Unexpected clipboard write error: {ex.Message}");
                 return false;
             }
+            finally
+            {
+                if (!ownershipTransferred && hMem != IntPtr.Zero)
+                {
+                    _ = GlobalFree(hMem);
+                }
+
+                _ = CloseClipboard();
+            }
+
+            Thread.Sleep(RetryDelaysMs[attempt]);
         }
 
         return false;
@@ -368,10 +453,29 @@ public sealed class Win32ClipboardWatcher : IDisposable
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseClipboard();
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr GetClipboardData(uint uFormat);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetOpenClipboardWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalFree(IntPtr hMem);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr GlobalLock(IntPtr hMem);

@@ -13,6 +13,8 @@ import com.clipbridge.app.core.DiagnosticLog
 import com.clipbridge.app.core.TextClassifier
 import rikka.shizuku.Shizuku
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Monitors clipboard changes in the background via a Shizuku UserService running with shell/root
@@ -53,6 +55,8 @@ class ShizukuClipboardEngine internal constructor(
     private var onStatusChanged: ((Boolean, String) -> Unit)? = null
     private var lastReportedActive: Boolean? = null
     private var lastReportedMessage: String? = null
+    private var pendingRetryFuture: ScheduledFuture<*>? = null
+    private var retryAttempt: Int = 0
 
     override val isActive: Boolean
         get() = activeFlag
@@ -197,6 +201,9 @@ class ShizukuClipboardEngine internal constructor(
                 } else if (attached) {
                     shouldUnbindFailedProxy = false
                     activeFlag = true
+                    retryAttempt = 0
+                    pendingRetryFuture?.cancel(false)
+                    pendingRetryFuture = null
                     log.info("Shizuku clipboard listener attached")
                     prepareStatusLocked(true, STATUS_ACTIVE)
                 } else {
@@ -217,6 +224,7 @@ class ShizukuClipboardEngine internal constructor(
             log.warn("Shizuku UserService disconnected")
             val notify = clearServiceStateLockedAndPrepareStatus(false, STATUS_SHIZUKU_STOPPED)
             notify?.invoke()
+            scheduleRetryIfAlive()
         }
     }
 
@@ -256,6 +264,7 @@ class ShizukuClipboardEngine internal constructor(
         val shouldRemoveListeners: Boolean
         val serviceToStop: IClipboardUserService?
         val wasBoundOrBinding: Boolean
+        val retryToCancel: ScheduledFuture<*>?
 
         synchronized(gate) {
             started = false
@@ -264,6 +273,9 @@ class ShizukuClipboardEngine internal constructor(
             wasBoundOrBinding = userService != null || isBinding
             userService = null
             isBinding = false
+            retryAttempt = 0
+            retryToCancel = pendingRetryFuture
+            pendingRetryFuture = null
             onTextCaptured = null
             onStatusChanged = null
             lastReportedActive = null
@@ -271,6 +283,7 @@ class ShizukuClipboardEngine internal constructor(
             shouldRemoveListeners = listenersRegistered
             listenersRegistered = false
         }
+        retryToCancel?.cancel(false)
 
         if (shouldRemoveListeners) {
             gateway.removeBinderReceivedListener(binderReceivedListener)
@@ -319,6 +332,40 @@ class ShizukuClipboardEngine internal constructor(
         } catch (t: Throwable) {
             log.warn("Shizuku permission request error: ${t.message ?: t.javaClass.simpleName}")
             false
+        }
+    }
+
+    /**
+     * Re-checks Shizuku availability & permission and binds if idle.
+     * Useful on app resume (e.g., after toggling permission directly inside Shizuku).
+     */
+    fun recheckAndBind() {
+        val shouldCheck = synchronized(gate) {
+            started && !activeFlag && !isBinding && userService == null
+        }
+        if (shouldCheck) {
+            evaluateAndBind()
+        }
+    }
+
+    private fun scheduleRetryIfAlive() {
+        if (!gateway.pingBinder()) {
+            return
+        }
+        synchronized(gate) {
+            if (!started || activeFlag || isBinding || userService != null) {
+                return
+            }
+            if (retryAttempt >= RETRY_DELAYS_SECONDS.size) {
+                return
+            }
+            val delaySeconds = RETRY_DELAYS_SECONDS[retryAttempt++]
+            pendingRetryFuture?.cancel(false)
+            pendingRetryFuture = retryExecutor.schedule({
+                synchronized(gate) { pendingRetryFuture = null }
+                recheckAndBind()
+            }, delaySeconds, TimeUnit.SECONDS)
+            log.info("Scheduled Shizuku rebind attempt $retryAttempt in ${delaySeconds}s")
         }
     }
 
@@ -383,6 +430,7 @@ class ShizukuClipboardEngine internal constructor(
             log.warn("Shizuku bindUserService failed: ${t.message ?: t.javaClass.simpleName}")
             val notify = clearServiceStateLockedAndPrepareStatus(false, STATUS_SHIZUKU_STOPPED)
             notify?.invoke()
+            scheduleRetryIfAlive()
         }
     }
 
@@ -430,8 +478,14 @@ class ShizukuClipboardEngine internal constructor(
         const val STATUS_SHIZUKU_STOPPED = "Shizuku stopped"
         const val STATUS_PERMISSION_NEEDED = "Shizuku permission needed"
 
+        private val RETRY_DELAYS_SECONDS = longArrayOf(2L, 4L, 8L)
+
         private val defaultCallbackExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "clipbridge-shizuku-cb").apply { isDaemon = true }
+        }
+
+        private val retryExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "clipbridge-shizuku-retry").apply { isDaemon = true }
         }
     }
 }

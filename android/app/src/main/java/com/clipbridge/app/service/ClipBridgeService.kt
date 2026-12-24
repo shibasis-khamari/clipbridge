@@ -282,7 +282,10 @@ class ClipBridgeService : Service() {
         ensureForeground()
 
         when (intent?.action) {
-            null, ACTION_START -> triggerReconnect()
+            null, ACTION_START -> {
+                if (::shizukuEngine.isInitialized) shizukuEngine.recheckAndBind()
+                triggerReconnect()
+            }
 
             ACTION_PAUSE_TOGGLE -> {
                 serviceScope.launch {
@@ -392,6 +395,7 @@ class ClipBridgeService : Service() {
             }
 
             ACTION_RECONNECT_NOW -> {
+                if (::shizukuEngine.isInitialized) shizukuEngine.recheckAndBind()
                 serviceScope.launch {
                     closeActiveWebSocket(NORMAL_CLOSE_CODE, "Manual reconnect")
                     triggerReconnect()
