@@ -1,13 +1,22 @@
 package com.clipbridge.app
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ComponentName
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.database.Cursor
+import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Binder
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.RemoteException
 import android.os.TransactionTooLargeException
+import androidx.test.core.app.ApplicationProvider
 import com.clipbridge.app.clipboard.ClipboardBinderBridge
 import com.clipbridge.app.clipboard.ClipboardUserService
 import com.clipbridge.app.clipboard.IClipboardChangedCallback
@@ -17,6 +26,8 @@ import com.clipbridge.app.clipboard.ShizukuClipboardEngine
 import com.clipbridge.app.clipboard.ShizukuGateway
 import com.clipbridge.app.core.DiagnosticLog
 import com.clipbridge.app.core.TextClassifier
+import com.clipbridge.app.service.PreparedImage
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -24,7 +35,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -195,6 +209,15 @@ class ShizukuClipboardEngineTest {
                 fakeService.callback!!.onTextChanged(utf8Bytes)
             }
 
+            override fun onImageChanged(
+                pfd: ParcelFileDescriptor?,
+                mimeType: String?,
+                width: Int,
+                height: Int
+            ) {
+                fakeService.callback!!.onImageChanged(pfd, mimeType, width, height)
+            }
+
             override fun onNotice(code: String?, message: String?) {
                 notices.add(code.orEmpty() to message.orEmpty())
                 fakeService.callback!!.onNotice(code, message)
@@ -220,6 +243,13 @@ class ShizukuClipboardEngineTest {
             override fun onTextChanged(utf8Bytes: ByteArray?) {
                 throw TransactionTooLargeException("simulated ipc overflow")
             }
+
+            override fun onImageChanged(
+                pfd: ParcelFileDescriptor?,
+                mimeType: String?,
+                width: Int,
+                height: Int
+            ) = Unit
 
             override fun onNotice(code: String?, message: String?) {
                 notices.add(code.orEmpty() to message.orEmpty())
@@ -295,6 +325,153 @@ class ShizukuClipboardEngineTest {
 
         val uriClip = ClipData.newRawUri("img", android.net.Uri.parse("content://example/img.png"))
         assertNull(ClipboardUserService.extractPlainText(uriClip, null))
+    }
+
+    @Test
+    fun processClipChangeCapturesCopiedImageUriAndStreamsThroughPipe() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val gateway = FakeShizukuGateway(alive = true, permission = PackageManager.PERMISSION_GRANTED)
+        val fakeService = FakeClipboardUserService()
+        val capturedImages = mutableListOf<PreparedImage>()
+
+        val engine = ShizukuClipboardEngine(
+            log = DiagnosticLog(),
+            gateway = gateway,
+            userIdProvider = { 0 },
+            serviceWrapper = { fakeService },
+            callbackDispatcher = { it.run() }
+        )
+        engine.start(
+            onTextCaptured = {},
+            onStatusChanged = { _, _ -> },
+            onImageCaptured = { capturedImages.add(it) }
+        )
+        gateway.connectService(Binder())
+
+        val bitmap = Bitmap.createBitmap(6, 4, Bitmap.Config.ARGB_8888)
+        val pngBytes = ByteArrayOutputStream().apply {
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, this)
+        }.toByteArray()
+        bitmap.recycle()
+
+        val imageUri = Uri.parse("content://com.android.chrome.FileProvider/images/photo.png")
+        shadowOf(context.contentResolver).registerInputStream(imageUri, ByteArrayInputStream(pngBytes))
+
+        val clip = ClipData(
+            ClipDescription("Copied image", arrayOf("image/png")),
+            ClipData.Item(imageUri)
+        )
+        val bridge = FixedClipBridge(clip)
+
+        ClipboardUserService.processClipChange(
+            bridge = bridge,
+            callback = fakeService.callback!!,
+            userId = 0,
+            deviceId = 0,
+            context = context
+        )
+
+        assertEquals(1, capturedImages.size)
+        assertEquals("image/png", capturedImages[0].mimeType)
+        assertEquals(6, capturedImages[0].width)
+        assertEquals(4, capturedImages[0].height)
+        assertArrayEquals(pngBytes, capturedImages[0].bytes)
+    }
+
+    @Test
+    fun processClipChangeIgnoresOwnFileProviderImageEchoAndHandlesSecurityErrorNonFatally() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val gateway = FakeShizukuGateway(alive = true, permission = PackageManager.PERMISSION_GRANTED)
+        val fakeService = FakeClipboardUserService()
+        val notices = mutableListOf<Pair<String, String>>()
+        val capturedImages = mutableListOf<PreparedImage>()
+
+        val engine = ShizukuClipboardEngine(
+            log = DiagnosticLog(),
+            gateway = gateway,
+            userIdProvider = { 0 },
+            serviceWrapper = { fakeService },
+            callbackDispatcher = { it.run() },
+            onNoticeCallback = { code, message -> notices.add(code to message) }
+        )
+        engine.start(
+            onTextCaptured = {},
+            onStatusChanged = { _, _ -> },
+            onImageCaptured = { capturedImages.add(it) }
+        )
+        gateway.connectService(Binder())
+
+        // 1. Own FileProvider URI must be ignored silently so Windows->Android image writes never echo back.
+        val echoUri = Uri.parse("content://${context.packageName}.fileprovider/media/123.png")
+        val echoClip = ClipData(
+            ClipDescription("ClipBridge", arrayOf("image/png")),
+            ClipData.Item(echoUri)
+        )
+        ClipboardUserService.processClipChange(
+            bridge = FixedClipBridge(echoClip),
+            callback = fakeService.callback!!,
+            userId = 0,
+            deviceId = 0,
+            context = context
+        )
+        assertEquals(0, capturedImages.size)
+        assertEquals(0, notices.size)
+        assertTrue(engine.isActive)
+
+        // 2. SecurityException from a third-party ContentProvider must emit non-fatal notice & keep listener active.
+        val blockedAuthority = "com.blocked.clipboard.provider"
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            blockedAuthority,
+            ThrowingSecurityProvider()
+        )
+        val blockedUri = Uri.parse("content://$blockedAuthority/secret.png")
+        val blockedClip = ClipData(
+            ClipDescription("Blocked image", arrayOf("image/png")),
+            ClipData.Item(blockedUri)
+        )
+        ClipboardUserService.processClipChange(
+            bridge = FixedClipBridge(blockedClip),
+            callback = fakeService.callback!!,
+            userId = 0,
+            deviceId = 0,
+            context = context
+        )
+        assertEquals(0, capturedImages.size)
+        assertEquals(1, notices.size)
+        assertEquals(ClipboardUserService.NOTICE_IMAGE_READ_FAILED, notices[0].first)
+        assertTrue(engine.isActive)
+        assertEquals(0, gateway.unbindCount)
+    }
+
+    private class FixedClipBridge(
+        private val clip: ClipData?
+    ) : ClipboardBinderBridge {
+        override fun addPrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int) = Unit
+        override fun removePrimaryClipChangedListener(listener: Any, userId: Int, deviceId: Int) = Unit
+        override fun getPrimaryClip(userId: Int, deviceId: Int): ClipData? = clip
+    }
+
+    private class ThrowingSecurityProvider : ContentProvider() {
+        override fun onCreate(): Boolean = true
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?
+        ): Cursor? = null
+        override fun getType(uri: Uri): String = "image/png"
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?
+        ): Int = 0
+        override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+            throw SecurityException("Permission Denial reading $uri")
+        }
     }
 
     private class FakeShizukuGateway(

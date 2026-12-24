@@ -254,25 +254,11 @@ class ClipBridgeService : Service() {
             scope = serviceScope,
             log = log,
             onScreenshotCaptured = { prepared ->
-                val activeCoordinator = synchronized(coordinatorGate) { coordinator }
-                if (activeCoordinator == null || activeCoordinator.isPaused || !securePrefs.autoSendScreenshots) {
-                    return@ScreenshotWatcher
-                }
-                val mediaId = java.util.UUID.randomUUID().toString()
-                try {
-                    mediaStore.save(mediaId, prepared.mimeType, prepared.bytes, prepared.sha256Hex)
-                    activeCoordinator.handleLocalImage(
-                        mediaId = mediaId,
-                        mimeType = prepared.mimeType,
-                        byteSize = prepared.bytes.size.toLong(),
-                        width = prepared.width,
-                        height = prepared.height,
-                        sha256Hex = prepared.sha256Hex,
-                        forcePushFromHistory = false
-                    )
-                } catch (ex: Exception) {
-                    log.warn("Failed saving captured screenshot: ${ex.message ?: ex.javaClass.simpleName}")
-                }
+                handleCapturedImage(
+                    prepared = prepared,
+                    requireAutoScreenshots = true,
+                    sourceLabel = "screenshot"
+                )
             }
         )
 
@@ -319,6 +305,15 @@ class ClipBridgeService : Service() {
             onStatusChanged = { active, message ->
                 updateUiStateAndNotify {
                     it.copy(shizukuActive = active, shizukuStatus = message)
+                }
+            },
+            onImageCaptured = { prepared ->
+                serviceScope.launch(Dispatchers.IO) {
+                    handleCapturedImage(
+                        prepared = prepared,
+                        requireAutoScreenshots = false,
+                        sourceLabel = "copied image"
+                    )
                 }
             }
         )
@@ -1081,6 +1076,38 @@ class ClipBridgeService : Service() {
         try {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun handleCapturedImage(
+        prepared: PreparedImage,
+        requireAutoScreenshots: Boolean,
+        sourceLabel: String
+    ) {
+        val activeCoordinator = synchronized(coordinatorGate) { coordinator }
+        if (activeCoordinator == null || activeCoordinator.isPaused) {
+            return
+        }
+        if (requireAutoScreenshots && !securePrefs.autoSendScreenshots) {
+            return
+        }
+        if (echoSuppressor.shouldIgnoreLocalChange(prepared.sha256Hex)) {
+            return
+        }
+        val mediaId = java.util.UUID.randomUUID().toString()
+        try {
+            mediaStore.save(mediaId, prepared.mimeType, prepared.bytes, prepared.sha256Hex)
+            activeCoordinator.handleLocalImage(
+                mediaId = mediaId,
+                mimeType = prepared.mimeType,
+                byteSize = prepared.bytes.size.toLong(),
+                width = prepared.width,
+                height = prepared.height,
+                sha256Hex = prepared.sha256Hex,
+                forcePushFromHistory = false
+            )
+        } catch (ex: Exception) {
+            log.warn("Failed saving captured $sourceLabel: ${ex.message ?: ex.javaClass.simpleName}")
         }
     }
 

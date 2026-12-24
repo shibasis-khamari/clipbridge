@@ -1,16 +1,22 @@
 package com.clipbridge.app.clipboard
 
 import android.content.ClipData
+import android.content.ContentResolver
 import android.content.Context
 import android.content.IOnPrimaryClipChangedListener
+import android.net.Uri
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteException
 import android.os.TransactionTooLargeException
 import androidx.annotation.Keep
 import com.clipbridge.app.core.TextClassifier
+import com.clipbridge.app.service.ImageUtils
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import kotlin.system.exitProcess
 
 /**
@@ -179,6 +185,15 @@ class ClipboardUserService : IClipboardUserService.Stub {
         const val ERROR_PREFIX_SECURITY = "SECURITY:"
         const val ERROR_PREFIX_RUNTIME = "ERROR:"
         const val NOTICE_TOO_LARGE = "TOO_LARGE"
+        const val NOTICE_IMAGE_READ_FAILED = "IMAGE_READ_FAILED"
+
+        private const val SHELL_PACKAGE = "com.android.shell"
+        private const val FILE_PROVIDER_SUFFIX = ".fileprovider"
+        private const val DEFAULT_FILE_PROVIDER_AUTHORITY = "com.clipbridge.app.fileprovider"
+
+        private val defaultPipeExecutor: Executor = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "clipbridge-img-pipe").apply { isDaemon = true }
+        }
 
         internal fun processClipChange(
             bridge: ClipboardBinderBridge,
@@ -191,6 +206,20 @@ class ClipboardUserService : IClipboardUserService.Stub {
             try {
                 // Do NOT skip ClipDescription.EXTRA_IS_SENSITIVE (allowed per spec).
                 val clip = bridge.getPrimaryClip(userId, deviceId)
+                val imageCandidate = extractImageUri(clip, context)
+                if (imageCandidate != null) {
+                    if (isOwnFileProviderUri(imageCandidate.first, context)) {
+                        return
+                    }
+                    dispatchClipImage(
+                        uri = imageCandidate.first,
+                        declaredMime = imageCandidate.second,
+                        context = context,
+                        callback = callback,
+                        onFatalCallbackDead = onFatalCallbackDead
+                    )
+                    return
+                }
                 val rawText = extractPlainText(clip, context) ?: return
                 dispatchClipText(rawText, callback, onFatalCallbackDead)
             } catch (_: TransactionTooLargeException) {
@@ -284,6 +313,222 @@ class ClipboardUserService : IClipboardUserService.Stub {
                 }
             }
             return null
+        }
+
+        internal fun isOwnFileProviderUri(uri: Uri, context: Context?): Boolean {
+            val authority = uri.authority?.lowercase() ?: return false
+            if (authority == DEFAULT_FILE_PROVIDER_AUTHORITY) {
+                return true
+            }
+            val pkgAuthority = context?.packageName?.takeIf { it.isNotBlank() }?.let {
+                "${it.lowercase()}$FILE_PROVIDER_SUFFIX"
+            }
+            return pkgAuthority != null && authority == pkgAuthority
+        }
+
+        internal fun extractImageUri(clip: ClipData?, context: Context?): Pair<Uri, String?>? {
+            if (clip == null || clip.itemCount <= 0) {
+                return null
+            }
+            val description = clip.description
+            var concreteDescriptionMime: String? = null
+            var descriptionHasImage = false
+            if (description != null) {
+                for (i in 0 until description.mimeTypeCount) {
+                    val mime = description.getMimeType(i)?.trim()?.lowercase() ?: continue
+                    if (mime.startsWith("image/")) {
+                        descriptionHasImage = true
+                        if (mime != "image/*" && concreteDescriptionMime == null) {
+                            concreteDescriptionMime = mime
+                        }
+                    }
+                }
+                if (!descriptionHasImage && description.hasMimeType("image/*")) {
+                    descriptionHasImage = true
+                }
+            }
+
+            for (i in 0 until clip.itemCount) {
+                val uri = clip.getItemAt(i)?.uri ?: continue
+                val scheme = uri.scheme?.lowercase()
+                if (scheme != ContentResolver.SCHEME_CONTENT && scheme != ContentResolver.SCHEME_FILE) {
+                    continue
+                }
+                if (isOwnFileProviderUri(uri, context)) {
+                    return uri to (concreteDescriptionMime ?: "image/png")
+                }
+                val resolvedMime = resolveUriMime(context, uri)
+                if (resolvedMime != null && resolvedMime.startsWith("image/", ignoreCase = true)) {
+                    return uri to resolvedMime
+                }
+                if (descriptionHasImage) {
+                    return uri to concreteDescriptionMime
+                }
+            }
+            return null
+        }
+
+        internal fun dispatchClipImage(
+            uri: Uri,
+            declaredMime: String?,
+            context: Context?,
+            callback: IClipboardChangedCallback,
+            onFatalCallbackDead: () -> Unit = {},
+            pipeExecutor: Executor = defaultPipeExecutor
+        ) {
+            if (context == null) {
+                return
+            }
+            val (rawBytes, exceededRawLimit, readError) = readImageBytes(context, uri)
+            if (exceededRawLimit) {
+                notifyNotice(
+                    callback,
+                    NOTICE_TOO_LARGE,
+                    "Skipped copied image exceeding 15 MB limit",
+                    onFatalCallbackDead
+                )
+                return
+            }
+            if (readError != null) {
+                notifyNotice(
+                    callback,
+                    NOTICE_IMAGE_READ_FAILED,
+                    "Unable to read copied image URI: $readError",
+                    onFatalCallbackDead
+                )
+                return
+            }
+            if (rawBytes == null || rawBytes.isEmpty()) {
+                return
+            }
+
+            val prepared = ImageUtils.prepareFromBytes(rawBytes, declaredMime)
+            if (prepared == null) {
+                if (ImageUtils.detectMimeType(rawBytes, declaredMime) != null) {
+                    notifyNotice(
+                        callback,
+                        NOTICE_TOO_LARGE,
+                        "Skipped copied image exceeding 15 MB limit",
+                        onFatalCallbackDead
+                    )
+                }
+                return
+            }
+
+            val pipe = try {
+                ParcelFileDescriptor.createPipe()
+            } catch (t: Throwable) {
+                notifyNotice(
+                    callback,
+                    NOTICE_IMAGE_READ_FAILED,
+                    "Failed creating pipe for copied image: ${t.message ?: t.javaClass.simpleName}",
+                    onFatalCallbackDead
+                )
+                return
+            }
+            val readSide = pipe[0]
+            val writeSide = pipe[1]
+
+            pipeExecutor.execute {
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { output ->
+                        output.write(prepared.bytes)
+                        output.flush()
+                    }
+                } catch (_: Throwable) {
+                    try {
+                        writeSide.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            try {
+                callback.onImageChanged(readSide, prepared.mimeType, prepared.width, prepared.height)
+            } catch (_: TransactionTooLargeException) {
+                notifyNotice(
+                    callback,
+                    NOTICE_TOO_LARGE,
+                    "Copied image exceeded Binder transaction limit",
+                    onFatalCallbackDead
+                )
+            } catch (_: RemoteException) {
+                onFatalCallbackDead()
+            } finally {
+                try {
+                    readSide.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        private data class ImageReadResult(
+            val bytes: ByteArray?,
+            val exceededRawLimit: Boolean,
+            val errorMessage: String?
+        )
+
+        private fun readImageBytes(context: Context, uri: Uri): ImageReadResult {
+            val contexts = buildList {
+                val primary = resolveContentResolverContext(context)
+                add(primary)
+                if (primary !== context) {
+                    add(context)
+                }
+            }
+            var lastError: String? = null
+            for (candidate in contexts) {
+                try {
+                    val stream = candidate.contentResolver.openInputStream(uri) ?: continue
+                    stream.use { input ->
+                        val bytes = ImageUtils.readBytesWithLimit(input)
+                        return if (bytes == null) {
+                            ImageReadResult(null, exceededRawLimit = true, errorMessage = null)
+                        } else {
+                            ImageReadResult(bytes, exceededRawLimit = false, errorMessage = null)
+                        }
+                    }
+                } catch (sec: SecurityException) {
+                    lastError = sec.message ?: "SecurityException"
+                } catch (t: Throwable) {
+                    lastError = t.message ?: t.javaClass.simpleName
+                }
+            }
+            return ImageReadResult(null, exceededRawLimit = false, errorMessage = lastError)
+        }
+
+        private fun resolveUriMime(context: Context?, uri: Uri): String? {
+            if (context == null) {
+                return null
+            }
+            val resolverContext = resolveContentResolverContext(context)
+            return try {
+                resolverContext.contentResolver.getType(uri)
+            } catch (_: Throwable) {
+                if (resolverContext !== context) {
+                    try {
+                        context.contentResolver.getType(uri)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
+        }
+
+        // ClipboardService grants URI read permission to "com.android.shell" (UID 2000); matching
+        // that package in ContentResolver avoids AppOps UID-vs-package attribution mismatches.
+        private fun resolveContentResolverContext(context: Context): Context {
+            return if (Process.myUid() == Process.SHELL_UID && context.packageName != SHELL_PACKAGE) {
+                try {
+                    context.createPackageContext(SHELL_PACKAGE, 0)
+                } catch (_: Throwable) {
+                    context
+                }
+            } else {
+                context
+            }
         }
 
         internal fun unwrapThrowable(throwable: Throwable): Throwable =

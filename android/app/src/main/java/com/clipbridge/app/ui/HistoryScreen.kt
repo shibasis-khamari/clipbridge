@@ -693,7 +693,6 @@ private fun HistoryItemCard(
     }
 
     Surface(
-        onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         color = cardBaseColor,
@@ -876,12 +875,22 @@ private fun HistoryItemCard(
                             )
                         }
                     }
-                    IconButton(onClick = onClick) {
+                    TextButton(
+                        onClick = onClick,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Default.ContentCopy,
                             contentDescription = "Copy & send to laptop",
                             tint = accentColor,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Copy",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = accentColor
                         )
                     }
                     IconButton(onClick = onTogglePin) {

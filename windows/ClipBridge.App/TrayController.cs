@@ -201,29 +201,19 @@ public sealed class TrayController : IDisposable
         using (var g = Drawing.Graphics.FromImage(bitmap))
         {
             g.SmoothingMode = Drawing2D.SmoothingMode.AntiAlias;
+            g.InterpolationMode = Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = Drawing2D.PixelOffsetMode.HighQuality;
             g.Clear(Drawing.Color.Transparent);
 
-            // Clipboard body
-            using var bodyPath = CreateRoundedRect(new Drawing.RectangleF(5, 6, 19, 22), 3.5f);
-            using var bodyFill = new Drawing.SolidBrush(Drawing.Color.FromArgb(248, 250, 252));
-            using var bodyBorder = new Drawing.Pen(Drawing.Color.FromArgb(30, 41, 59), 1.8f);
-            g.FillPath(bodyFill, bodyPath);
-            g.DrawPath(bodyBorder, bodyPath);
-
-            // Clipboard top clip
-            using var clipPath = CreateRoundedRect(new Drawing.RectangleF(10, 3, 9, 5), 2f);
-            using var clipFill = new Drawing.SolidBrush(Drawing.Color.FromArgb(51, 65, 85));
-            g.FillPath(clipFill, clipPath);
-
-            // Faint text lines
-            using var linePen = new Drawing.Pen(Drawing.Color.FromArgb(148, 163, 184), 1.6f)
+            using var baseImage = LoadTrayBaseBitmap();
+            if (baseImage is not null)
             {
-                StartCap = Drawing2D.LineCap.Round,
-                EndCap = Drawing2D.LineCap.Round
-            };
-            g.DrawLine(linePen, 9, 13, 20, 13);
-            g.DrawLine(linePen, 9, 18, 18, 18);
-            g.DrawLine(linePen, 9, 23, 15, 23);
+                g.DrawImage(baseImage, new Drawing.Rectangle(0, 0, size, size));
+            }
+            else
+            {
+                DrawFallbackClipboard(g);
+            }
 
             // Status dot (Green = Connected, Amber = Reconnecting / TailscaleOff, Gray = Paused)
             var dotColor = status switch
@@ -237,8 +227,8 @@ public sealed class TrayController : IDisposable
 
             using var haloBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(255, 255, 255));
             using var dotBrush = new Drawing.SolidBrush(dotColor);
-            g.FillEllipse(haloBrush, 17, 17, 14, 14);
-            g.FillEllipse(dotBrush, 19, 19, 10, 10);
+            g.FillEllipse(haloBrush, 18, 18, 13, 13);
+            g.FillEllipse(dotBrush, 20, 20, 9, 9);
         }
 
         var hIcon = bitmap.GetHicon();
@@ -251,6 +241,51 @@ public sealed class TrayController : IDisposable
         {
             _ = DestroyIcon(hIcon);
         }
+    }
+
+    private static Drawing.Image? LoadTrayBaseBitmap()
+    {
+        var assembly = typeof(TrayController).Assembly;
+        var resourceName = assembly
+            .GetManifestResourceNames()
+            .FirstOrDefault(name => name.EndsWith("clipbridge-tray.png", StringComparison.OrdinalIgnoreCase));
+        if (resourceName is null)
+        {
+            return null;
+        }
+
+        using var stream = assembly.GetManifestResourceStream(resourceName);
+        if (stream is null)
+        {
+            return null;
+        }
+
+        return Drawing.Image.FromStream(stream);
+    }
+
+    private static void DrawFallbackClipboard(Drawing.Graphics g)
+    {
+        // Clipboard body
+        using var bodyPath = CreateRoundedRect(new Drawing.RectangleF(5, 6, 19, 22), 3.5f);
+        using var bodyFill = new Drawing.SolidBrush(Drawing.Color.FromArgb(248, 250, 252));
+        using var bodyBorder = new Drawing.Pen(Drawing.Color.FromArgb(30, 41, 59), 1.8f);
+        g.FillPath(bodyFill, bodyPath);
+        g.DrawPath(bodyBorder, bodyPath);
+
+        // Clipboard top clip
+        using var clipPath = CreateRoundedRect(new Drawing.RectangleF(10, 3, 9, 5), 2f);
+        using var clipFill = new Drawing.SolidBrush(Drawing.Color.FromArgb(51, 65, 85));
+        g.FillPath(clipFill, clipPath);
+
+        // Faint text lines
+        using var linePen = new Drawing.Pen(Drawing.Color.FromArgb(148, 163, 184), 1.6f)
+        {
+            StartCap = Drawing2D.LineCap.Round,
+            EndCap = Drawing2D.LineCap.Round
+        };
+        g.DrawLine(linePen, 9, 13, 20, 13);
+        g.DrawLine(linePen, 9, 18, 18, 18);
+        g.DrawLine(linePen, 9, 23, 15, 23);
     }
 
     private static Drawing2D.GraphicsPath CreateRoundedRect(Drawing.RectangleF rect, float radius)

@@ -62,7 +62,7 @@ class NotificationHelper(private val context: Context) {
         )
 
         val builder = NotificationCompat.Builder(appContext, CHANNEL_STATUS)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(com.clipbridge.app.R.drawable.ic_stat_clipbridge)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
@@ -107,7 +107,7 @@ class NotificationHelper(private val context: Context) {
 
         // Never echo clipboard text (may contain passwords/user IDs/OTPs) into notification content.
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ALERTS)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(com.clipbridge.app.R.drawable.ic_stat_clipbridge)
             .setContentTitle("Copy from Laptop")
             .setContentText("Tap Copy to place text on clipboard")
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -130,7 +130,7 @@ class NotificationHelper(private val context: Context) {
             "Skipped >512 KB copy"
         }
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ALERTS)
-            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setSmallIcon(com.clipbridge.app.R.drawable.ic_stat_clipbridge)
             .setContentTitle(title)
             .setContentText(message)
             .setAutoCancel(true)

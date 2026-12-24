@@ -6,11 +6,15 @@ import android.content.ServiceConnection
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteException
 import com.clipbridge.app.core.ClassifyResultKind
 import com.clipbridge.app.core.DiagnosticLog
 import com.clipbridge.app.core.TextClassifier
+import com.clipbridge.app.data.LocalMediaStore
+import com.clipbridge.app.service.ImageUtils
+import com.clipbridge.app.service.PreparedImage
 import rikka.shizuku.Shizuku
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -52,6 +56,7 @@ class ShizukuClipboardEngine internal constructor(
     private var listenersRegistered: Boolean = false
     private var userService: IClipboardUserService? = null
     private var onTextCaptured: ((String) -> Unit)? = null
+    private var onImageCaptured: ((PreparedImage) -> Unit)? = null
     private var onStatusChanged: ((Boolean, String) -> Unit)? = null
     private var lastReportedActive: Boolean? = null
     private var lastReportedMessage: String? = null
@@ -107,6 +112,53 @@ class ShizukuClipboardEngine internal constructor(
                     }
                     ClassifyResultKind.ACCEPT -> callback(classified.normalizedText)
                 }
+            })
+        }
+
+        override fun onImageChanged(
+            pfd: ParcelFileDescriptor?,
+            mimeType: String?,
+            width: Int,
+            height: Int
+        ) {
+            if (pfd == null) {
+                return
+            }
+            val shouldProcess = synchronized(gate) { started && onImageCaptured != null }
+            if (!shouldProcess) {
+                safeClose(pfd)
+                return
+            }
+            callbackDispatcher(Runnable {
+                val rawBytes = try {
+                    ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                        ImageUtils.readBytesWithLimit(input, maxBytes = LocalMediaStore.MAX_IMAGE_BYTES)
+                    }
+                } catch (t: Throwable) {
+                    log.warn("Failed reading copied image stream: ${t.message ?: t.javaClass.simpleName}")
+                    null
+                } finally {
+                    safeClose(pfd)
+                }
+                if (rawBytes == null) {
+                    val maxMb = LocalMediaStore.MAX_IMAGE_BYTES / (1024 * 1024)
+                    val message = "Skipped copied image exceeding $maxMb MB limit"
+                    log.warn(message)
+                    onNoticeCallback(ClipboardUserService.NOTICE_TOO_LARGE, message)
+                    return@Runnable
+                }
+                val callback = synchronized(gate) {
+                    if (!started) null else onImageCaptured
+                } ?: return@Runnable
+                val prepared = ImageUtils.prepareFromBytes(rawBytes, mimeType) ?: return@Runnable
+                val normalized = if (prepared.width > 0 && prepared.height > 0) {
+                    prepared
+                } else if (width > 0 && height > 0) {
+                    prepared.copy(width = width, height = height)
+                } else {
+                    prepared
+                }
+                callback(normalized)
             })
         }
 
@@ -230,11 +282,13 @@ class ShizukuClipboardEngine internal constructor(
 
     override fun start(
         onTextCaptured: (String) -> Unit,
-        onStatusChanged: (isActive: Boolean, statusMessage: String) -> Unit
+        onStatusChanged: (isActive: Boolean, statusMessage: String) -> Unit,
+        onImageCaptured: (PreparedImage) -> Unit
     ) {
         val registerListeners: Boolean
         synchronized(gate) {
             this.onTextCaptured = onTextCaptured
+            this.onImageCaptured = onImageCaptured
             this.onStatusChanged = onStatusChanged
             started = true
             lastReportedActive = null
@@ -277,6 +331,7 @@ class ShizukuClipboardEngine internal constructor(
             retryToCancel = pendingRetryFuture
             pendingRetryFuture = null
             onTextCaptured = null
+            onImageCaptured = null
             onStatusChanged = null
             lastReportedActive = null
             lastReportedMessage = null
@@ -471,8 +526,15 @@ class ShizukuClipboardEngine internal constructor(
 
     companion object {
         const val REQUEST_CODE_SHIZUKU = 47_651
-        const val USER_SERVICE_VERSION = 1
+        const val USER_SERVICE_VERSION = 2
         const val PER_USER_RANGE = 100_000
+
+        private fun safeClose(pfd: ParcelFileDescriptor) {
+            try {
+                pfd.close()
+            } catch (_: Throwable) {
+            }
+        }
 
         const val STATUS_ACTIVE = "Shizuku active"
         const val STATUS_SHIZUKU_STOPPED = "Shizuku stopped"
