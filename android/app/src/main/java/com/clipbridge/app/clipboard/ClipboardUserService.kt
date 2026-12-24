@@ -1,10 +1,15 @@
 package com.clipbridge.app.clipboard
 
+import android.content.AttributionSource
 import android.content.ClipData
 import android.content.ContentResolver
 import android.content.Context
 import android.content.IOnPrimaryClipChangedListener
+import android.content.res.AssetFileDescriptor
 import android.net.Uri
+import android.os.Binder
+import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
@@ -13,6 +18,9 @@ import android.os.TransactionTooLargeException
 import androidx.annotation.Keep
 import com.clipbridge.app.core.TextClassifier
 import com.clipbridge.app.service.ImageUtils
+import java.io.FileInputStream
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.util.concurrent.Executor
@@ -201,12 +209,13 @@ class ClipboardUserService : IClipboardUserService.Stub {
             userId: Int,
             deviceId: Int,
             context: Context?,
-            onFatalCallbackDead: () -> Unit = {}
+            onFatalCallbackDead: () -> Unit = {},
+            contentReader: ClipboardContentReader = SystemContentReader
         ) {
             try {
                 // Do NOT skip ClipDescription.EXTRA_IS_SENSITIVE (allowed per spec).
                 val clip = bridge.getPrimaryClip(userId, deviceId)
-                val imageCandidate = extractImageUri(clip, context)
+                val imageCandidate = extractImageUri(clip, context, userId, contentReader)
                 if (imageCandidate != null) {
                     if (isOwnFileProviderUri(imageCandidate.first, context)) {
                         return
@@ -214,9 +223,11 @@ class ClipboardUserService : IClipboardUserService.Stub {
                     dispatchClipImage(
                         uri = imageCandidate.first,
                         declaredMime = imageCandidate.second,
+                        userId = userId,
                         context = context,
                         callback = callback,
-                        onFatalCallbackDead = onFatalCallbackDead
+                        onFatalCallbackDead = onFatalCallbackDead,
+                        contentReader = contentReader
                     )
                     return
                 }
@@ -326,7 +337,12 @@ class ClipboardUserService : IClipboardUserService.Stub {
             return pkgAuthority != null && authority == pkgAuthority
         }
 
-        internal fun extractImageUri(clip: ClipData?, context: Context?): Pair<Uri, String?>? {
+        internal fun extractImageUri(
+            clip: ClipData?,
+            context: Context?,
+            userId: Int = 0,
+            contentReader: ClipboardContentReader = SystemContentReader
+        ): Pair<Uri, String?>? {
             if (clip == null || clip.itemCount <= 0) {
                 return null
             }
@@ -357,7 +373,11 @@ class ClipboardUserService : IClipboardUserService.Stub {
                 if (isOwnFileProviderUri(uri, context)) {
                     return uri to (concreteDescriptionMime ?: "image/png")
                 }
-                val resolvedMime = resolveUriMime(context, uri)
+                val resolvedMime = try {
+                    contentReader.getType(context, uri, userId)
+                } catch (_: Throwable) {
+                    null
+                }
                 if (resolvedMime != null && resolvedMime.startsWith("image/", ignoreCase = true)) {
                     return uri to resolvedMime
                 }
@@ -373,13 +393,15 @@ class ClipboardUserService : IClipboardUserService.Stub {
             declaredMime: String?,
             context: Context?,
             callback: IClipboardChangedCallback,
+            userId: Int = 0,
             onFatalCallbackDead: () -> Unit = {},
-            pipeExecutor: Executor = defaultPipeExecutor
+            pipeExecutor: Executor = defaultPipeExecutor,
+            contentReader: ClipboardContentReader = SystemContentReader
         ) {
-            if (context == null) {
+            if (context == null && uri.scheme?.lowercase() != ContentResolver.SCHEME_CONTENT) {
                 return
             }
-            val (rawBytes, exceededRawLimit, readError) = readImageBytes(context, uri)
+            val (rawBytes, exceededRawLimit, readError) = readImageBytes(context, uri, userId, contentReader)
             if (exceededRawLimit) {
                 notifyNotice(
                     callback,
@@ -402,19 +424,8 @@ class ClipboardUserService : IClipboardUserService.Stub {
                 return
             }
 
-            val prepared = ImageUtils.prepareFromBytes(rawBytes, declaredMime)
-            if (prepared == null) {
-                if (ImageUtils.detectMimeType(rawBytes, declaredMime) != null) {
-                    notifyNotice(
-                        callback,
-                        NOTICE_TOO_LARGE,
-                        "Skipped copied image exceeding 15 MB limit",
-                        onFatalCallbackDead
-                    )
-                }
-                return
-            }
-
+            // Stream raw bytes over the pipe so all BitmapFactory transcoding/resizing happens once
+            // inside the app process (ShizukuClipboardEngine) rather than app_process UID 2000.
             val pipe = try {
                 ParcelFileDescriptor.createPipe()
             } catch (t: Throwable) {
@@ -432,7 +443,7 @@ class ClipboardUserService : IClipboardUserService.Stub {
             pipeExecutor.execute {
                 try {
                     ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { output ->
-                        output.write(prepared.bytes)
+                        output.write(rawBytes)
                         output.flush()
                     }
                 } catch (_: Throwable) {
@@ -444,7 +455,7 @@ class ClipboardUserService : IClipboardUserService.Stub {
             }
 
             try {
-                callback.onImageChanged(readSide, prepared.mimeType, prepared.width, prepared.height)
+                callback.onImageChanged(readSide, declaredMime, 0, 0)
             } catch (_: TransactionTooLargeException) {
                 notifyNotice(
                     callback,
@@ -468,66 +479,30 @@ class ClipboardUserService : IClipboardUserService.Stub {
             val errorMessage: String?
         )
 
-        private fun readImageBytes(context: Context, uri: Uri): ImageReadResult {
-            val contexts = buildList {
-                val primary = resolveContentResolverContext(context)
-                add(primary)
-                if (primary !== context) {
-                    add(context)
-                }
-            }
-            var lastError: String? = null
-            for (candidate in contexts) {
-                try {
-                    val stream = candidate.contentResolver.openInputStream(uri) ?: continue
-                    stream.use { input ->
-                        val bytes = ImageUtils.readBytesWithLimit(input)
-                        return if (bytes == null) {
-                            ImageReadResult(null, exceededRawLimit = true, errorMessage = null)
-                        } else {
-                            ImageReadResult(bytes, exceededRawLimit = false, errorMessage = null)
-                        }
-                    }
-                } catch (sec: SecurityException) {
-                    lastError = sec.message ?: "SecurityException"
-                } catch (t: Throwable) {
-                    lastError = t.message ?: t.javaClass.simpleName
-                }
-            }
-            return ImageReadResult(null, exceededRawLimit = false, errorMessage = lastError)
-        }
-
-        private fun resolveUriMime(context: Context?, uri: Uri): String? {
-            if (context == null) {
-                return null
-            }
-            val resolverContext = resolveContentResolverContext(context)
+        private fun readImageBytes(
+            context: Context?,
+            uri: Uri,
+            userId: Int,
+            contentReader: ClipboardContentReader
+        ): ImageReadResult {
             return try {
-                resolverContext.contentResolver.getType(uri)
-            } catch (_: Throwable) {
-                if (resolverContext !== context) {
-                    try {
-                        context.contentResolver.getType(uri)
-                    } catch (_: Throwable) {
-                        null
+                val stream = contentReader.openInputStream(context, uri, userId)
+                    ?: return ImageReadResult(null, exceededRawLimit = false, errorMessage = "Empty stream for $uri")
+                stream.use { input ->
+                    val bytes = ImageUtils.readBytesWithLimit(input)
+                    if (bytes == null) {
+                        ImageReadResult(null, exceededRawLimit = true, errorMessage = null)
+                    } else {
+                        ImageReadResult(bytes, exceededRawLimit = false, errorMessage = null)
                     }
-                } else {
-                    null
                 }
-            }
-        }
-
-        // ClipboardService grants URI read permission to "com.android.shell" (UID 2000); matching
-        // that package in ContentResolver avoids AppOps UID-vs-package attribution mismatches.
-        private fun resolveContentResolverContext(context: Context): Context {
-            return if (Process.myUid() == Process.SHELL_UID && context.packageName != SHELL_PACKAGE) {
-                try {
-                    context.createPackageContext(SHELL_PACKAGE, 0)
-                } catch (_: Throwable) {
-                    context
-                }
-            } else {
-                context
+            } catch (t: Throwable) {
+                val cause = unwrapThrowable(t)
+                ImageReadResult(
+                    bytes = null,
+                    exceededRawLimit = false,
+                    errorMessage = cause.message ?: cause.javaClass.simpleName
+                )
             }
         }
 
@@ -545,6 +520,315 @@ class ClipboardUserService : IClipboardUserService.Stub {
 
         private fun Throwable.isSecurityFailure(): Boolean =
             unwrapThrowable(this) is SecurityException
+    }
+}
+
+internal interface ClipboardContentReader {
+    fun getType(context: Context?, uri: Uri, userId: Int): String?
+    fun openInputStream(context: Context?, uri: Uri, userId: Int): InputStream?
+}
+
+internal object SystemContentReader : ClipboardContentReader {
+    override fun getType(context: Context?, uri: Uri, userId: Int): String? {
+        val uid = Process.myUid()
+        if (uri.scheme?.lowercase() == ContentResolver.SCHEME_CONTENT && (uid == Process.SHELL_UID || uid == 0)) {
+            val shell = ShellContentProviderAccess.createSystemAccessOrNull()
+            if (shell != null) {
+                return shell.getType(uri, userId)
+            }
+        }
+        return context?.contentResolver?.getType(uri)
+    }
+
+    override fun openInputStream(context: Context?, uri: Uri, userId: Int): InputStream? {
+        if (uri.scheme?.lowercase() == ContentResolver.SCHEME_FILE) {
+            val path = uri.path ?: return null
+            return FileInputStream(path)
+        }
+        val uid = Process.myUid()
+        if (uri.scheme?.lowercase() == ContentResolver.SCHEME_CONTENT && (uid == Process.SHELL_UID || uid == 0)) {
+            val shell = ShellContentProviderAccess.createSystemAccessOrNull()
+            if (shell != null) {
+                return shell.openInputStream(uri, userId)
+            }
+        }
+        return context?.contentResolver?.openInputStream(uri)
+    }
+}
+
+/**
+ * Reads `content://` URIs from UID 2000 (Shizuku shell) or UID 0 using `IActivityManager`
+ * external provider acquisition and an explicit `AttributionSource` whose package matches the
+ * caller UID (`"com.android.shell"` for 2000), bypassing `ContextImpl`'s sticky `mOpPackageName`.
+ */
+internal class ShellContentProviderAccess(
+    private val activityManager: Any,
+    private val activityManagerInterface: Class<*>,
+    private val contentProviderInterface: Class<*>,
+    private val callingUid: Int = Process.myUid(),
+    private val callingPackage: String = if (callingUid == 0) "android" else "com.android.shell"
+) {
+    private val getProviderMethod: Method? = activityManagerInterface.methods.firstOrNull { method ->
+        method.name == "getContentProviderExternal" &&
+            method.parameterTypes.toList() == listOf(
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                IBinder::class.java,
+                String::class.java
+            )
+    }
+
+    private val removeProviderAsUserMethod: Method? = activityManagerInterface.methods.firstOrNull { method ->
+        method.name == "removeContentProviderExternalAsUser" &&
+            method.parameterTypes.toList() == listOf(
+                String::class.java,
+                IBinder::class.java,
+                Int::class.javaPrimitiveType
+            )
+    } ?: activityManagerInterface.methods.firstOrNull { method ->
+        method.name == "removeContentProviderExternal" &&
+            method.parameterTypes.toList() == listOf(String::class.java, IBinder::class.java)
+    }
+
+    private val getTypeWithAttrMethod: Method? = contentProviderInterface.methods.firstOrNull { method ->
+        method.name == "getType" &&
+            method.parameterTypes.toList() == listOf(AttributionSource::class.java, Uri::class.java)
+    }
+
+    private val getTypeLegacyMethod: Method? = contentProviderInterface.methods.firstOrNull { method ->
+        method.name == "getType" &&
+            method.parameterTypes.toList() == listOf(Uri::class.java)
+    }
+
+    private val openAssetFileMethod: Method? = findOpenMethod("openAssetFile", 4)
+    private val openFileMethod: Method? = findOpenMethod("openFile", 4)
+    private val openTypedAssetFileMethod: Method? = findOpenTypedMethod()
+
+    fun getType(uri: Uri, defaultUserId: Int): String? {
+        val (cleanUri, targetUserId) = unwrapUserIdAuthority(uri, defaultUserId)
+        val authority = cleanUri.authority?.takeIf { it.isNotBlank() } ?: return null
+        val acquired = acquireProvider(authority, targetUserId) ?: return null
+        return try {
+            val attr = buildAttributionSource()
+            when {
+                getTypeWithAttrMethod != null ->
+                    getTypeWithAttrMethod.invoke(acquired.provider, attr, cleanUri) as? String
+                getTypeLegacyMethod != null ->
+                    getTypeLegacyMethod.invoke(acquired.provider, cleanUri) as? String
+                else -> null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            releaseProvider(authority, acquired.token, targetUserId)
+        }
+    }
+
+    fun openInputStream(uri: Uri, defaultUserId: Int): InputStream? {
+        val (cleanUri, targetUserId) = unwrapUserIdAuthority(uri, defaultUserId)
+        val authority = cleanUri.authority?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Content URI missing authority: $uri")
+        val acquired = acquireProvider(authority, targetUserId)
+            ?: throw IllegalStateException("Could not find content provider '$authority' for user $targetUserId")
+
+        return try {
+            val attr = buildAttributionSource()
+            val innerStream = openStreamFromProvider(acquired.provider, attr, cleanUri)
+            if (innerStream == null) {
+                releaseProvider(authority, acquired.token, targetUserId)
+                return null
+            }
+            ProviderReleasingInputStream(innerStream) {
+                releaseProvider(authority, acquired.token, targetUserId)
+            }
+        } catch (t: Throwable) {
+            releaseProvider(authority, acquired.token, targetUserId)
+            throw ClipboardUserService.unwrapThrowable(t)
+        }
+    }
+
+    private fun openStreamFromProvider(provider: Any, attr: AttributionSource, uri: Uri): InputStream? {
+        var firstError: Throwable? = null
+
+        if (openAssetFileMethod != null) {
+            try {
+                val afd = openAssetFileMethod.invoke(provider, attr, uri, "r", null) as? AssetFileDescriptor
+                if (afd != null) {
+                    return afd.createInputStream()
+                }
+            } catch (t: Throwable) {
+                val cause = ClipboardUserService.unwrapThrowable(t)
+                if (cause is SecurityException) {
+                    throw cause
+                }
+                firstError = cause
+            }
+        }
+
+        if (openFileMethod != null) {
+            try {
+                val pfd = openFileMethod.invoke(provider, attr, uri, "r", null) as? ParcelFileDescriptor
+                if (pfd != null) {
+                    return ParcelFileDescriptor.AutoCloseInputStream(pfd)
+                }
+            } catch (t: Throwable) {
+                val cause = ClipboardUserService.unwrapThrowable(t)
+                if (cause is SecurityException) {
+                    throw cause
+                }
+                if (firstError == null) {
+                    firstError = cause
+                }
+            }
+        }
+
+        if (openTypedAssetFileMethod != null) {
+            try {
+                val afd = openTypedAssetFileMethod.invoke(provider, attr, uri, "image/*", null, null)
+                    as? AssetFileDescriptor
+                if (afd != null) {
+                    return afd.createInputStream()
+                }
+            } catch (t: Throwable) {
+                val cause = ClipboardUserService.unwrapThrowable(t)
+                if (cause is SecurityException) {
+                    throw cause
+                }
+                if (firstError == null) {
+                    firstError = cause
+                }
+            }
+        }
+
+        if (firstError != null) {
+            throw firstError
+        }
+        return null
+    }
+
+    private data class AcquiredProvider(
+        val provider: Any,
+        val token: IBinder
+    )
+
+    private fun acquireProvider(authority: String, userId: Int): AcquiredProvider? {
+        val getMethod = getProviderMethod
+            ?: throw NoSuchMethodException("IActivityManager.getContentProviderExternal unavailable")
+        val token = Binder()
+        val holder = try {
+            getMethod.invoke(activityManager, authority, userId, token, PROVIDER_TAG)
+        } catch (t: Throwable) {
+            throw ClipboardUserService.unwrapThrowable(t)
+        } ?: return null
+
+        val providerField = try {
+            holder.javaClass.getField("provider")
+        } catch (_: NoSuchFieldException) {
+            holder.javaClass.getDeclaredField("provider").apply { isAccessible = true }
+        }
+        val provider = providerField.get(holder) ?: run {
+            releaseProvider(authority, token, userId)
+            return null
+        }
+        return AcquiredProvider(provider, token)
+    }
+
+    private fun releaseProvider(authority: String, token: IBinder, userId: Int) {
+        val removeMethod = removeProviderAsUserMethod ?: return
+        try {
+            if (removeMethod.parameterCount == 3) {
+                removeMethod.invoke(activityManager, authority, token, userId)
+            } else {
+                removeMethod.invoke(activityManager, authority, token)
+            }
+        } catch (_: Throwable) {
+            // Best-effort provider release.
+        }
+    }
+
+    private fun buildAttributionSource(): AttributionSource {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return AttributionSource.Builder(callingUid)
+                .setPackageName(callingPackage)
+                .build()
+        }
+        error("AttributionSource requires API 31+")
+    }
+
+    private fun findOpenMethod(name: String, argCount: Int): Method? =
+        contentProviderInterface.methods.firstOrNull { method ->
+            val params = method.parameterTypes
+            method.name == name &&
+                params.size == argCount &&
+                params[0] == AttributionSource::class.java &&
+                params[1] == Uri::class.java &&
+                params[2] == String::class.java
+        }
+
+    private fun findOpenTypedMethod(): Method? =
+        contentProviderInterface.methods.firstOrNull { method ->
+            val params = method.parameterTypes
+            method.name == "openTypedAssetFile" &&
+                params.size == 5 &&
+                params[0] == AttributionSource::class.java &&
+                params[1] == Uri::class.java &&
+                params[2] == String::class.java &&
+                params[3] == Bundle::class.java
+        }
+
+    private class ProviderReleasingInputStream(
+        delegate: InputStream,
+        private val onClose: () -> Unit
+    ) : FilterInputStream(delegate) {
+        private var closed = false
+
+        override fun close() {
+            if (closed) {
+                return
+            }
+            closed = true
+            try {
+                super.close()
+            } finally {
+                onClose()
+            }
+        }
+    }
+
+    companion object {
+        private const val PROVIDER_TAG = "*clipbridge*"
+
+        internal fun unwrapUserIdAuthority(uri: Uri, defaultUserId: Int): Pair<Uri, Int> {
+            val encodedAuthority = uri.encodedAuthority ?: return uri to defaultUserId
+            val atIndex = encodedAuthority.indexOf('@')
+            if (atIndex <= 0) {
+                return uri to defaultUserId
+            }
+            val parsedUserId = encodedAuthority.substring(0, atIndex).toIntOrNull()
+                ?: return uri to defaultUserId
+            val hostAuthority = encodedAuthority.substring(atIndex + 1)
+            if (hostAuthority.isBlank()) {
+                return uri to defaultUserId
+            }
+            val cleanUri = uri.buildUpon().encodedAuthority(hostAuthority).build()
+            return cleanUri to parsedUserId
+        }
+
+        fun createSystemAccessOrNull(): ShellContentProviderAccess? {
+            return try {
+                val amClass = Class.forName("android.app.ActivityManager")
+                val am = amClass.getMethod("getService").invoke(null) ?: return null
+                val amInterface = Class.forName("android.app.IActivityManager")
+                val providerInterface = Class.forName("android.content.IContentProvider")
+                ShellContentProviderAccess(
+                    activityManager = am,
+                    activityManagerInterface = amInterface,
+                    contentProviderInterface = providerInterface
+                )
+            } catch (_: Throwable) {
+                null
+            }
+        }
     }
 }
 

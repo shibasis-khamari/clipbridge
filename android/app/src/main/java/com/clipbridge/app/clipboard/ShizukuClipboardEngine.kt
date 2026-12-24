@@ -132,7 +132,7 @@ class ShizukuClipboardEngine internal constructor(
             callbackDispatcher(Runnable {
                 val rawBytes = try {
                     ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
-                        ImageUtils.readBytesWithLimit(input, maxBytes = LocalMediaStore.MAX_IMAGE_BYTES)
+                        ImageUtils.readBytesWithLimit(input)
                     }
                 } catch (t: Throwable) {
                     log.warn("Failed reading copied image stream: ${t.message ?: t.javaClass.simpleName}")
@@ -150,7 +150,16 @@ class ShizukuClipboardEngine internal constructor(
                 val callback = synchronized(gate) {
                     if (!started) null else onImageCaptured
                 } ?: return@Runnable
-                val prepared = ImageUtils.prepareFromBytes(rawBytes, mimeType) ?: return@Runnable
+                val prepared = ImageUtils.prepareFromBytes(rawBytes, mimeType)
+                if (prepared == null) {
+                    if (ImageUtils.detectMimeType(rawBytes, mimeType) != null) {
+                        val maxMb = LocalMediaStore.MAX_IMAGE_BYTES / (1024 * 1024)
+                        val message = "Skipped copied image exceeding $maxMb MB limit"
+                        log.warn(message)
+                        onNoticeCallback(ClipboardUserService.NOTICE_TOO_LARGE, message)
+                    }
+                    return@Runnable
+                }
                 val normalized = if (prepared.width > 0 && prepared.height > 0) {
                     prepared
                 } else if (width > 0 && height > 0) {
@@ -526,7 +535,7 @@ class ShizukuClipboardEngine internal constructor(
 
     companion object {
         const val REQUEST_CODE_SHIZUKU = 47_651
-        const val USER_SERVICE_VERSION = 2
+        const val USER_SERVICE_VERSION = 3
         const val PER_USER_RANGE = 100_000
 
         private fun safeClose(pfd: ParcelFileDescriptor) {

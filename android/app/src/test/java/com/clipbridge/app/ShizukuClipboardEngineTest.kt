@@ -1,5 +1,6 @@
 package com.clipbridge.app
 
+import android.content.AttributionSource
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ComponentName
@@ -12,6 +13,7 @@ import android.database.Cursor
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Binder
+import android.os.CancellationSignal
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
@@ -22,6 +24,7 @@ import com.clipbridge.app.clipboard.ClipboardUserService
 import com.clipbridge.app.clipboard.IClipboardChangedCallback
 import com.clipbridge.app.clipboard.IClipboardUserService
 import com.clipbridge.app.clipboard.ReflectiveClipboardBridge
+import com.clipbridge.app.clipboard.ShellContentProviderAccess
 import com.clipbridge.app.clipboard.ShizukuClipboardEngine
 import com.clipbridge.app.clipboard.ShizukuGateway
 import com.clipbridge.app.core.DiagnosticLog
@@ -474,6 +477,38 @@ class ShizukuClipboardEngineTest {
         }
     }
 
+    @Test
+    fun shellContentProviderAccessUnwrapsUserAuthorityAndUsesShellAttributionSourceOverPrivateProxy() {
+        val rawPhotoBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val fakeProvider = PrivateContentProviderProxyFactory.createProvider(rawPhotoBytes)
+        val fakeAm = PrivateContentProviderProxyFactory.createActivityManager(fakeProvider)
+        val access = ShellContentProviderAccess(
+            activityManager = fakeAm,
+            activityManagerInterface = FakeActivityManager::class.java,
+            contentProviderInterface = FakeContentProvider::class.java,
+            callingUid = 2000,
+            callingPackage = "com.android.shell"
+        )
+
+        val multiUserUri = Uri.parse("content://0@com.google.android.apps.photos.contentprovider/image/42")
+        val resolvedType = access.getType(multiUserUri, defaultUserId = 10)
+        assertEquals("image/jpeg", resolvedType)
+        assertEquals("com.google.android.apps.photos.contentprovider", fakeAm.lastAcquiredAuthority)
+        assertEquals(0, fakeAm.lastAcquiredUserId)
+        assertEquals(1, fakeAm.removeCalls)
+
+        val stream = access.openInputStream(multiUserUri, defaultUserId = 10)
+        val read = stream!!.use { it.readBytes() }
+        assertArrayEquals(rawPhotoBytes, read)
+        assertEquals("com.android.shell", fakeProvider.lastAttributionPackage)
+        assertEquals(2000, fakeProvider.lastAttributionUid)
+        assertEquals(
+            "content://com.google.android.apps.photos.contentprovider/image/42",
+            fakeProvider.lastOpenedUri.toString()
+        )
+        assertEquals(2, fakeAm.removeCalls)
+    }
+
     private class FakeShizukuGateway(
         var alive: Boolean,
         var permission: Int
@@ -645,6 +680,99 @@ class ShizukuClipboardEngineTest {
             ): ClipData {
                 lastGetPackage = callingPackage
                 return ClipData.newPlainText("ClipBridge", "secret-clip")
+            }
+        }
+    }
+
+    data class FakeHolder(
+        @JvmField val provider: FakeContentProvider
+    )
+
+    interface FakeActivityManager {
+        val lastAcquiredAuthority: String?
+        val lastAcquiredUserId: Int
+        val removeCalls: Int
+
+        fun getContentProviderExternal(
+            name: String,
+            userId: Int,
+            token: IBinder,
+            tag: String
+        ): FakeHolder
+
+        fun removeContentProviderExternalAsUser(
+            name: String,
+            token: IBinder,
+            userId: Int
+        )
+    }
+
+    interface FakeContentProvider {
+        val lastAttributionPackage: String?
+        val lastAttributionUid: Int
+        val lastOpenedUri: Uri?
+
+        fun getType(uri: Uri): String?
+
+        fun openFile(
+            attributionSource: AttributionSource,
+            url: Uri,
+            mode: String,
+            signal: CancellationSignal?
+        ): ParcelFileDescriptor?
+    }
+
+    object PrivateContentProviderProxyFactory {
+        fun createProvider(bytes: ByteArray): FakeContentProvider = PrivateProvider(bytes)
+        fun createActivityManager(provider: FakeContentProvider): FakeActivityManager = PrivateAm(provider)
+
+        private class PrivateProvider(private val bytes: ByteArray) : FakeContentProvider {
+            override var lastAttributionPackage: String? = null
+            override var lastAttributionUid: Int = -1
+            override var lastOpenedUri: Uri? = null
+
+            override fun getType(uri: Uri): String = "image/jpeg"
+
+            override fun openFile(
+                attributionSource: AttributionSource,
+                url: Uri,
+                mode: String,
+                signal: CancellationSignal?
+            ): ParcelFileDescriptor {
+                lastAttributionPackage = attributionSource.packageName
+                lastAttributionUid = attributionSource.uid
+                lastOpenedUri = url
+                if (attributionSource.packageName != "com.android.shell") {
+                    throw SecurityException("Package ${attributionSource.packageName} does not match uid")
+                }
+                val pipe = ParcelFileDescriptor.createPipe()
+                ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(bytes) }
+                return pipe[0]
+            }
+        }
+
+        private class PrivateAm(private val provider: FakeContentProvider) : FakeActivityManager {
+            override var lastAcquiredAuthority: String? = null
+            override var lastAcquiredUserId: Int = -1
+            override var removeCalls: Int = 0
+
+            override fun getContentProviderExternal(
+                name: String,
+                userId: Int,
+                token: IBinder,
+                tag: String
+            ): FakeHolder {
+                lastAcquiredAuthority = name
+                lastAcquiredUserId = userId
+                return FakeHolder(provider)
+            }
+
+            override fun removeContentProviderExternalAsUser(
+                name: String,
+                token: IBinder,
+                userId: Int
+            ) {
+                removeCalls++
             }
         }
     }
