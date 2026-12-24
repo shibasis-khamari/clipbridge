@@ -9,7 +9,8 @@ public enum ContentType
 {
     Text,
     Url,
-    Otp
+    Otp,
+    Image
 }
 
 /// <summary>
@@ -29,6 +30,7 @@ public enum HistoryFilter
 {
     All,
     Links,
+    Images,
     Pinned
 }
 
@@ -67,7 +69,12 @@ public sealed record ClipItem(
     bool IsPinned,
     bool IsDeleted,
     long? DeletedAtMs,
-    long UpdatedAtMs);
+    long UpdatedAtMs,
+    string? MediaId = null,
+    string? MimeType = null,
+    long ByteSize = 0,
+    int Width = 0,
+    int Height = 0);
 
 /// <summary>
 /// QR/JSON pairing payload generated on Windows and consumed by Android.

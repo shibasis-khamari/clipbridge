@@ -252,9 +252,30 @@ Shared `ConnectionStatus` enum values across Windows and Android:
 
 ---
 
-## 8. Future v2 Extension Hook (Images & Screenshots)
+## 8. v2 Extension — Images & Screenshots
 
-v1 handles `"text"`, `"url"`, and `"otp"` exclusively. To support screenshots and images in v2 without breaking v1 text/link sync:
-- Introduce `"content_type": "image"` on `clip_push` / `history_batch` carrying image metadata (`media_id`, `mime_type`, `byte_length`, `sha256`, `width`, `height`) instead of inline base64 blobs.
-- Transfer binary bytes out-of-band over an authenticated HTTP endpoint on the same Tailscale listener (`http://<tailscale-ip>:47651/media/<media_id>`).
-- Older/text-only handlers encountering `"v": 1` with unknown `content_type` safely ignore the unknown item without dropping the WebSocket connection.
+v1 handles `"text"`, `"url"`, and `"otp"`. v2 adds `"image"` without breaking v1 text/link sync:
+- Older/text-only handlers encountering `"v": 1` with an unknown `content_type` safely ignore the unknown item without dropping the WebSocket connection.
+
+### 8.1 Image Metadata Messages & HTTP Binary Media Lane
+
+- **WS `clip_push` / `history_batch` image fields:**
+  - `"content_type": "image"`
+  - `"text": ""`
+  - `"media_id": "<uuid>"`
+  - `"mime_type": "image/png" | "image/jpeg" | "image/webp"`
+  - `"byte_size": <long>` (max `15 * 1024 * 1024` bytes)
+  - `"width": <int>`
+  - `"height": <int>`
+  - `"content_hash": "<lowercase-sha256-of-image-bytes>"`
+  - `"persist_in_history": true` (on `clip_push`; `history_batch` carries `"is_pinned"`)
+- **HTTP Binary Media Lane** (served on the same Tailscale listener port `47651`, routed before WebSocket upgrade):
+  - `PUT /media/{media_id}`: uploads raw image bytes (`Content-Type: image/png | image/jpeg | image/webp`), max `15 * 1024 * 1024` bytes (`413` if larger). Verifies optional `X-ClipBridge-Hash` (lowercase hex SHA-256). Writes atomically (`.tmp` → rename). Returns `200 OK` JSON: `{"media_id":"...","byte_size":123,"content_hash":"..."}`.
+  - `GET /media/{media_id}`: returns raw image bytes with `Content-Type` header (`404` if missing).
+  - **Path validation:** `media_id` MUST match `^[a-fA-F0-9-]{8,64}$` (`400` otherwise; no path traversal).
+  - **HMAC authentication (required on every `/media/*` request; `401` on missing/bad/expired):**
+    - `X-ClipBridge-Device`: `<device_id>`
+    - `X-ClipBridge-Timestamp`: `<epoch_ms>` (skew `±300000` ms)
+    - `X-ClipBridge-Auth`: lowercase hex `HMAC-SHA256(base64_decode(pairing_secret), "<device_id>:<METHOD>:/media/<media_id>:<timestamp_ms>")` with uppercase `METHOD` (`PUT`/`GET`), verified in constant time.
+- **Upload-before-metadata rule:** Senders persist/upload image bytes to `/media/{media_id}` before emitting WS `clip_push`.
+- **Cache pruning:** Non-pinned images older than `30` days or exceeding `200 * 1024 * 1024` bytes (oldest first) are pruned locally. Pinned images are exempt. Deleting an item or `clear_unpinned` removes unreferenced media files from disk.

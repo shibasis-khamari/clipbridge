@@ -26,6 +26,7 @@ public partial class App : Application
     private AutoStartManager? _autoStartManager;
     private DeviceCredentials? _credentials;
     private HistoryStore? _historyStore;
+    private LocalMediaStore? _mediaStore;
     private EchoSuppressor? _echoSuppressor;
     private SyncEngine? _syncEngine;
     private ClipBridgeWsServer? _wsServer;
@@ -66,6 +67,7 @@ public partial class App : Application
 
             _logPath = Path.Combine(dataDir, "diagnostics.log");
             var dbPath = Path.Combine(dataDir, "history.db");
+            var mediaDir = Path.Combine(dataDir, "media");
             var secretsPath = Path.Combine(dataDir, "secrets.dat");
             var autoStartMarkerPath = Path.Combine(dataDir, "autostart.initialized");
 
@@ -78,6 +80,7 @@ public partial class App : Application
             _autoStartManager = new AutoStartManager(autoStartMarkerPath, _log);
             _autoStartManager.EnsureFirstRunDefault();
 
+            _mediaStore = new LocalMediaStore(mediaDir);
             _historyStore = new HistoryStore(dbPath);
             _historyStore.Initialize();
             PruneRetentionSafe();
@@ -93,6 +96,7 @@ public partial class App : Application
 
             _clipboardWatcher = new Win32ClipboardWatcher(_log);
             _clipboardWatcher.ClipboardTextChanged += OnLocalClipboardChanged;
+            _clipboardWatcher.ClipboardImageChanged += OnLocalClipboardImageChanged;
             _clipboardWatcher.Start();
 
             _hotkeyManager = new GlobalHotkeyManager(_log);
@@ -142,15 +146,17 @@ public partial class App : Application
             pairingSecretBase64: _credentials.PairingSecretBase64,
             historyStore: _historyStore,
             echoSuppressor: _echoSuppressor,
-            log: _log);
+            log: _log,
+            mediaStore: _mediaStore);
 
         engine.IsPaused = initialPaused;
         engine.RemoteClipboardApplyRequested += OnRemoteClipboardApplyRequested;
+        engine.RemoteImageApplyRequested += OnRemoteImageApplyRequested;
         engine.HistoryChanged += OnHistoryChanged;
         engine.StatusChanged += OnStatusChanged;
         engine.NoticeRaised += OnNoticeRaised;
 
-        var server = new ClipBridgeWsServer(engine, _log);
+        var server = new ClipBridgeWsServer(engine, _log, mediaStore: _mediaStore);
 
         if (_isShuttingDown)
         {
@@ -243,6 +249,7 @@ public partial class App : Application
     private void DetachEngineEvents(SyncEngine engine)
     {
         engine.RemoteClipboardApplyRequested -= OnRemoteClipboardApplyRequested;
+        engine.RemoteImageApplyRequested -= OnRemoteImageApplyRequested;
         engine.HistoryChanged -= OnHistoryChanged;
         engine.StatusChanged -= OnStatusChanged;
         engine.NoticeRaised -= OnNoticeRaised;
@@ -270,9 +277,63 @@ public partial class App : Application
         }
     }
 
+    private void OnLocalClipboardImageChanged(byte[] imageBytes, string mimeType, int width, int height)
+    {
+        try
+        {
+            _syncEngine?.HandleLocalClipboardImage(imageBytes, mimeType, width, height);
+        }
+        catch (Exception ex)
+        {
+            _log?.Error($"Error processing local clipboard image: {ex.Message}");
+        }
+    }
+
     private void OnRemoteClipboardApplyRequested(string text, bool isLive)
     {
         _clipboardWatcher?.WriteText(text);
+    }
+
+    private void OnRemoteImageApplyRequested(ClipItem item, bool isLive)
+    {
+        if (string.IsNullOrWhiteSpace(item.MediaId) || _mediaStore is null || _clipboardWatcher is null)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                byte[]? bytes = null;
+                for (var attempt = 0; attempt < 5; attempt++)
+                {
+                    bytes = _mediaStore.ReadBytes(item.MediaId);
+                    if (bytes is not null)
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(150).ConfigureAwait(false);
+                }
+
+                if (bytes is null)
+                {
+                    _log?.Warn($"Image media '{item.MediaId}' was not found in LocalMediaStore.");
+                    return;
+                }
+
+                var ok = await _clipboardWatcher.WriteImageAsync(bytes).ConfigureAwait(false);
+                if (!ok)
+                {
+                    _log?.Warn($"Failed to apply remote image '{item.MediaId}' to Windows clipboard.");
+                }
+            }
+            catch (Exception ex)
+            {
+                _log?.Warn($"Error applying remote image '{item.MediaId}': {ex.Message}");
+            }
+        });
     }
 
     private void OnHistoryChanged() => PostToUi(() => _historyWindow?.NotifyHistoryChanged());
@@ -303,10 +364,12 @@ public partial class App : Application
                 historyStore: _historyStore,
                 localDeviceId: _credentials.DeviceId,
                 onCopyAndPush: CopyAndPushFromHistory,
+                onCopyImageAndPush: CopyImageAndPushFromHistory,
                 onPinAsync: (id, pinned) => _syncEngine?.PinItemAsync(id, pinned) ?? Task.CompletedTask,
                 onDeleteAsync: id => _syncEngine?.DeleteItemAsync(id) ?? Task.CompletedTask,
                 onClearUnpinnedAsync: () => _syncEngine?.ClearUnpinnedAsync() ?? Task.CompletedTask,
-                onOpenPairing: () => _ = ShowPairingWindowAsync());
+                onOpenPairing: () => _ = ShowPairingWindowAsync(),
+                mediaStore: _mediaStore);
             _historyWindow.UpdateStatus(_currentStatus, _currentDetail);
         }
 
@@ -356,6 +419,32 @@ public partial class App : Application
         catch (Exception ex)
         {
             _log?.Error($"Error copying item from history: {ex.Message}");
+        }
+    }
+
+    private void CopyImageAndPushFromHistory(ClipItem item)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(item.MediaId) || _mediaStore is null)
+            {
+                return;
+            }
+
+            var bytes = _mediaStore.ReadBytes(item.MediaId);
+            if (bytes is null)
+            {
+                _log?.Warn($"Cannot copy image '{item.MediaId}': file missing from local cache.");
+                return;
+            }
+
+            var mime = item.MimeType ?? _mediaStore.TryGetMimeType(item.MediaId) ?? "image/png";
+            _syncEngine?.HandleLocalClipboardImage(bytes, mime, item.Width, item.Height, forcePushFromHistory: true);
+            _ = _clipboardWatcher?.WriteImageAsync(bytes);
+        }
+        catch (Exception ex)
+        {
+            _log?.Error($"Error copying image from history: {ex.Message}");
         }
     }
 
@@ -436,10 +525,23 @@ public partial class App : Application
     {
         try
         {
-            var pruned = _historyStore?.PruneRetention(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) ?? 0;
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var pruned = _historyStore?.PruneRetention(nowMs) ?? 0;
             if (pruned > 0)
             {
                 _log?.Info($"Pruned {pruned} expired clipboard history item(s).");
+            }
+
+            if (_historyStore is not null && _mediaStore is not null)
+            {
+                var pinnedMedia = _historyStore.GetPinnedMediaIds();
+                var removedMedia = _mediaStore.Prune(nowMs, pinnedMedia);
+                var referencedMedia = _historyStore.GetReferencedMediaIds();
+                removedMedia += _mediaStore.PruneUnreferenced(referencedMedia, nowMs);
+                if (removedMedia > 0)
+                {
+                    _log?.Info($"Pruned {removedMedia} expired or unreferenced media file(s).");
+                }
             }
         }
         catch (Exception ex)
@@ -488,6 +590,7 @@ public partial class App : Application
         if (_clipboardWatcher is not null)
         {
             _clipboardWatcher.ClipboardTextChanged -= OnLocalClipboardChanged;
+            _clipboardWatcher.ClipboardImageChanged -= OnLocalClipboardImageChanged;
             _clipboardWatcher.Dispose();
             _clipboardWatcher = null;
         }

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using ClipBridge.Core;
 
@@ -15,14 +16,17 @@ namespace ClipBridge.App;
 public partial class HistoryWindow : Window
 {
     private readonly HistoryStore _historyStore;
+    private readonly LocalMediaStore? _mediaStore;
     private readonly string _localDeviceId;
     private readonly Action<string> _onCopyAndPush;
+    private readonly Action<ClipItem> _onCopyImageAndPush;
     private readonly Func<string, bool, Task> _onPinAsync;
     private readonly Func<string, Task> _onDeleteAsync;
     private readonly Func<Task> _onClearUnpinnedAsync;
     private readonly Action _onOpenPairing;
     private readonly DispatcherTimer _relativeTimeTimer;
     private readonly DispatcherTimer _toastTimer;
+    private readonly Dictionary<string, BitmapImage?> _thumbnailCache = new(StringComparer.OrdinalIgnoreCase);
 
     private HistoryFilter _currentFilter = HistoryFilter.All;
     private bool _allowClose;
@@ -35,23 +39,31 @@ public partial class HistoryWindow : Window
         bool IsPhone,
         string RelativeTime,
         bool IsUrl,
+        bool IsImage,
+        bool IsTextOrUrl,
         bool IsPinned,
-        string PinLabel);
+        string PinLabel,
+        BitmapImage? Thumbnail,
+        string ImageMetaText);
 
     public HistoryWindow(
         HistoryStore historyStore,
         string localDeviceId,
         Action<string> onCopyAndPush,
+        Action<ClipItem> onCopyImageAndPush,
         Func<string, bool, Task> onPinAsync,
         Func<string, Task> onDeleteAsync,
         Func<Task> onClearUnpinnedAsync,
-        Action onOpenPairing)
+        Action onOpenPairing,
+        LocalMediaStore? mediaStore = null)
     {
         InitializeComponent();
 
         _historyStore = historyStore;
+        _mediaStore = mediaStore;
         _localDeviceId = localDeviceId;
         _onCopyAndPush = onCopyAndPush;
+        _onCopyImageAndPush = onCopyImageAndPush;
         _onPinAsync = onPinAsync;
         _onDeleteAsync = onDeleteAsync;
         _onClearUnpinnedAsync = onClearUnpinnedAsync;
@@ -170,15 +182,25 @@ public partial class HistoryWindow : Window
         foreach (var item in items)
         {
             var isPhone = !string.Equals(item.OriginDeviceId, _localDeviceId, StringComparison.Ordinal);
+            var isImage = item.ContentType == ContentType.Image;
             rows.Add(new HistoryRowViewModel(
                 Item: item,
-                PreviewText: BuildPreview(item.Text),
+                PreviewText: isImage ? string.Empty : BuildPreview(item.Text),
                 SourceBadge: isPhone ? "Phone" : "Laptop",
                 IsPhone: isPhone,
                 RelativeTime: FormatRelativeTime(item.CreatedAtMs, nowMs),
                 IsUrl: item.ContentType == ContentType.Url,
+                IsImage: isImage,
+                IsTextOrUrl: !isImage,
                 IsPinned: item.IsPinned,
-                PinLabel: item.IsPinned ? "Unpin" : "Pin"));
+                PinLabel: item.IsPinned ? "Unpin" : "Pin",
+                Thumbnail: isImage ? LoadThumbnailCached(item.MediaId) : null,
+                ImageMetaText: isImage ? FormatImageMeta(item) : string.Empty));
+        }
+
+        if (_thumbnailCache.Count > 250)
+        {
+            _thumbnailCache.Clear();
         }
 
         HistoryList.ItemsSource = rows;
@@ -213,9 +235,11 @@ public partial class HistoryWindow : Window
 
         _currentFilter = FilterLinksRadio.IsChecked == true
             ? HistoryFilter.Links
-            : FilterPinnedRadio.IsChecked == true
-                ? HistoryFilter.Pinned
-                : HistoryFilter.All;
+            : FilterImagesRadio.IsChecked == true
+                ? HistoryFilter.Images
+                : FilterPinnedRadio.IsChecked == true
+                    ? HistoryFilter.Pinned
+                    : HistoryFilter.All;
 
         RefreshItems();
     }
@@ -226,8 +250,16 @@ public partial class HistoryWindow : Window
     {
         if (sender is FrameworkElement { Tag: ClipItem item })
         {
-            _onCopyAndPush(item.Text);
-            ShowToast("Copied & pushed to phone");
+            if (item.ContentType == ContentType.Image)
+            {
+                _onCopyImageAndPush(item);
+                ShowToast("Copied image & pushed to phone");
+            }
+            else
+            {
+                _onCopyAndPush(item.Text);
+                ShowToast("Copied & pushed to phone");
+            }
         }
     }
 
@@ -283,6 +315,11 @@ public partial class HistoryWindow : Window
         try
         {
             await _onDeleteAsync(item.Id);
+            if (!string.IsNullOrEmpty(item.MediaId))
+            {
+                _thumbnailCache.Remove(item.MediaId);
+            }
+
             RefreshItems();
         }
         catch (Exception ex)
@@ -308,6 +345,7 @@ public partial class HistoryWindow : Window
         try
         {
             await _onClearUnpinnedAsync();
+            _thumbnailCache.Clear();
             RefreshItems();
             ShowToast("Cleared unpinned items");
         }
@@ -322,6 +360,66 @@ public partial class HistoryWindow : Window
         ToastText.Text = message;
         _toastTimer.Stop();
         _toastTimer.Start();
+    }
+
+    private BitmapImage? LoadThumbnailCached(string? mediaId)
+    {
+        if (string.IsNullOrWhiteSpace(mediaId) || _mediaStore is null)
+        {
+            return null;
+        }
+
+        if (_thumbnailCache.TryGetValue(mediaId, out var cached) && cached is not null)
+        {
+            return cached;
+        }
+
+        var path = _mediaStore.TryGetPath(mediaId);
+        if (path is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.DecodePixelWidth = 160;
+            bitmap.UriSource = new Uri(path, UriKind.Absolute);
+            bitmap.EndInit();
+            bitmap.Freeze();
+            _thumbnailCache[mediaId] = bitmap;
+            return bitmap;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string FormatImageMeta(ClipItem item)
+    {
+        var sizeText = FormatByteSize(item.ByteSize);
+        return item.Width > 0 && item.Height > 0
+            ? $"{item.Width}×{item.Height} · {sizeText}"
+            : sizeText;
+    }
+
+    private static string FormatByteSize(long bytes)
+    {
+        if (bytes < 1024)
+        {
+            return $"{bytes} B";
+        }
+
+        var kb = bytes / 1024.0;
+        if (kb < 1024)
+        {
+            return $"{Math.Round(kb):0} KB";
+        }
+
+        return $"{kb / 1024.0:0.0} MB";
     }
 
     private static string BuildPreview(string text)

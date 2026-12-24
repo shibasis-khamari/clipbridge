@@ -592,11 +592,103 @@ public sealed class SyncEngineTests : IDisposable
             engine.HandleIncomingMessage(BuildClipPushJson("big", PhoneId, 1, "text", true, bigText, _nowMs), NoOp));
         Assert.Equal(4003, bigEx.CloseCode);
 
-        // Unknown future v2 content_type is safely ignored without throwing.
+        // Unknown future content_type is safely ignored without throwing.
         await engine.HandleIncomingMessage(
-            BuildClipPushJson("img-1", PhoneId, 99, "image", true, "placeholder", _nowMs),
+            BuildClipPushJson("vid-1", PhoneId, 99, "future_video", true, "placeholder", _nowMs),
             NoOp);
         Assert.Empty(store.Search(string.Empty, HistoryFilter.All));
+    }
+
+    [Fact]
+    public async Task LocalAndRemoteImage_SyncsMetadata_DeletesUnreferencedMedia_AndRespectsReplay()
+    {
+        var mediaDir = Path.Combine(_tempDir, "engine-media");
+        var mediaStore = new LocalMediaStore(mediaDir);
+        var (engine, store, _, _) = CreateHarness("img-sync.db");
+        using var _ = store;
+
+        var imgSuppressor = new EchoSuppressor(() => _nowMs, suppressWindowMs: 2000);
+        var imgEngine = new SyncEngine(LaptopId, _secretBase64, store, imgSuppressor, () => _nowMs, mediaStore: mediaStore);
+
+        var outbound = new List<string>();
+        imgEngine.SetActiveSender(msg =>
+        {
+            outbound.Add(msg);
+            return Task.CompletedTask;
+        });
+
+        var appliedImages = new List<ClipItem>();
+        imgEngine.RemoteImageApplyRequested += (item, _) => appliedImages.Add(item);
+
+        // 1. Local image copy saves file + metadata + sends WS clip_push without base64.
+        var pngBytes = Encoding.UTF8.GetBytes("synthetic-png-payload");
+        imgEngine.HandleLocalClipboardImage(pngBytes, "image/png", 800, 600);
+
+        Assert.Single(outbound);
+        string localMediaId;
+        using (var pushDoc = Parse(outbound[0]))
+        {
+            var root = pushDoc.RootElement;
+            Assert.Equal("image", root.GetProperty("content_type").GetString());
+            Assert.Equal(string.Empty, root.GetProperty("text").GetString());
+            Assert.True(root.GetProperty("persist_in_history").GetBoolean());
+            Assert.Equal("image/png", root.GetProperty("mime_type").GetString());
+            Assert.Equal(pngBytes.LongLength, root.GetProperty("byte_size").GetInt64());
+            Assert.Equal(800, root.GetProperty("width").GetInt32());
+            Assert.Equal(600, root.GetProperty("height").GetInt32());
+            Assert.Equal(LocalMediaStore.ComputeHashHex(pngBytes), root.GetProperty("content_hash").GetString());
+            localMediaId = root.GetProperty("media_id").GetString()!;
+        }
+
+        Assert.NotNull(mediaStore.TryGetPath(localMediaId));
+
+        // Deleting local image removes unreferenced media file.
+        var storedLocal = store.Search(string.Empty, HistoryFilter.Images).Single();
+        await imgEngine.DeleteItemAsync(storedLocal.Id);
+        Assert.Null(mediaStore.TryGetPath(localMediaId));
+
+        // 2. Remote image clip_push applies once, acks on replay without re-applying.
+        var remoteBytes = Encoding.UTF8.GetBytes("remote-phone-image");
+        var remoteMediaId = Guid.NewGuid().ToString();
+        var remoteHash = LocalMediaStore.ComputeHashHex(remoteBytes);
+        mediaStore.Save(remoteMediaId, "image/jpeg", remoteBytes, remoteHash);
+
+        var inboundPush = JsonSerializer.Serialize(new
+        {
+            v = 1,
+            type = "clip_push",
+            id = "p-img-1",
+            seq = 1,
+            origin_device_id = PhoneId,
+            content_type = "image",
+            persist_in_history = true,
+            text = string.Empty,
+            media_id = remoteMediaId,
+            mime_type = "image/jpeg",
+            byte_size = remoteBytes.LongLength,
+            width = 1080,
+            height = 2400,
+            content_hash = remoteHash,
+            created_at_ms = _nowMs + 100
+        });
+
+        var replies = new List<string>();
+        await imgEngine.HandleIncomingMessage(inboundPush, msg =>
+        {
+            replies.Add(msg);
+            return Task.CompletedTask;
+        });
+        await imgEngine.HandleIncomingMessage(inboundPush, msg =>
+        {
+            replies.Add(msg);
+            return Task.CompletedTask;
+        });
+
+        Assert.Single(appliedImages);
+        Assert.Equal(remoteMediaId, appliedImages[0].MediaId);
+        Assert.Equal(2, replies.Count);
+        Assert.Equal("ack", Parse(replies[0]).RootElement.GetProperty("type").GetString());
+        Assert.Equal("ack", Parse(replies[1]).RootElement.GetProperty("type").GetString());
     }
 
     [Theory]

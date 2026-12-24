@@ -50,6 +50,7 @@ public sealed class SyncEngine
     private readonly EchoSuppressor _echoSuppressor;
     private readonly Func<long> _clockMs;
     private readonly DiagnosticLog? _log;
+    private readonly LocalMediaStore? _mediaStore;
     private readonly Lock _stateGate = new();
     private readonly HashSet<string> _recentSeenIds = new(StringComparer.Ordinal);
     private readonly HashSet<(string OriginDeviceId, long Seq)> _recentSeenOriginSeqs = [];
@@ -82,7 +83,8 @@ public sealed class SyncEngine
         HistoryStore historyStore,
         EchoSuppressor echoSuppressor,
         Func<long>? clockMs = null,
-        DiagnosticLog? log = null)
+        DiagnosticLog? log = null,
+        LocalMediaStore? mediaStore = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(localDeviceId);
         ArgumentException.ThrowIfNullOrWhiteSpace(pairingSecretBase64);
@@ -95,12 +97,18 @@ public sealed class SyncEngine
         _echoSuppressor = echoSuppressor;
         _clockMs = clockMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         _log = log;
+        _mediaStore = mediaStore;
     }
 
     /// <summary>
     /// Raised when a live remote clip should be written to the local OS clipboard (<c>text</c>, <c>isLive</c>).
     /// </summary>
     public event Action<string, bool>? RemoteClipboardApplyRequested;
+
+    /// <summary>
+    /// Raised when a live remote image clip should be written to the local OS clipboard (<c>item</c>, <c>isLive</c>).
+    /// </summary>
+    public event Action<ClipItem, bool>? RemoteImageApplyRequested;
 
     /// <summary>
     /// Raised whenever persisted clipboard history changes locally or from the remote peer.
@@ -119,6 +127,57 @@ public sealed class SyncEngine
 
     /// <summary>Local persistent UUID representing this Windows host.</summary>
     public string LocalDeviceId => _localDeviceId;
+
+    /// <summary>
+    /// Verifies HMAC headers on an incoming HTTP <c>/media/{media_id}</c> request in constant time.
+    /// </summary>
+    public bool VerifyHttpRequestAuth(
+        string? deviceId,
+        string? method,
+        string? path,
+        string? timestampHeader,
+        string? authHeader)
+    {
+        if (string.IsNullOrEmpty(deviceId) ||
+            string.IsNullOrEmpty(method) ||
+            string.IsNullOrEmpty(path) ||
+            string.IsNullOrEmpty(timestampHeader) ||
+            string.IsNullOrEmpty(authHeader))
+        {
+            return false;
+        }
+
+        if (!long.TryParse(timestampHeader, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var timestampMs))
+        {
+            return false;
+        }
+
+        return PairingAuth.VerifyHttpHmacConstantTime(
+            _pairingSecretBase64,
+            deviceId,
+            method,
+            path,
+            timestampMs,
+            authHeader,
+            _clockMs());
+    }
+
+    /// <summary>
+    /// Prunes expired/oversized non-pinned images and orphaned files older than the grace window.
+    /// </summary>
+    public int PruneMedia(long nowMs)
+    {
+        if (_mediaStore is null)
+        {
+            return 0;
+        }
+
+        var pinned = _historyStore.GetPinnedMediaIds();
+        var removed = _mediaStore.Prune(nowMs, pinned);
+        var referenced = _historyStore.GetReferencedMediaIds();
+        removed += _mediaStore.PruneUnreferenced(referenced, nowMs);
+        return removed;
+    }
 
     /// <summary>
     /// When <c>true</c>, pauses outgoing local clipboard capture/send and incoming OS clipboard overwrites,
@@ -455,6 +514,96 @@ public sealed class SyncEngine
     }
 
     /// <summary>
+    /// Processes a local OS clipboard image change (or explicit History re-push), persists bytes to
+    /// <see cref="LocalMediaStore"/> and metadata to <see cref="HistoryStore"/>, and dispatches a
+    /// WS <c>clip_push</c> with <c>content_type: "image"</c> (zero inline base64).
+    /// </summary>
+    public void HandleLocalClipboardImage(
+        byte[] imageBytes,
+        string mimeType,
+        int width,
+        int height,
+        bool forcePushFromHistory = false)
+    {
+        ArgumentNullException.ThrowIfNull(imageBytes);
+
+        if (IsPaused)
+        {
+            return;
+        }
+
+        if (_mediaStore is null)
+        {
+            _log?.Warn("Skipped local clipboard image because LocalMediaStore is not configured.");
+            return;
+        }
+
+        if (imageBytes.LongLength == 0)
+        {
+            return;
+        }
+
+        if (imageBytes.LongLength > LocalMediaStore.MaxBytes)
+        {
+            _log?.Warn($"Skipped clipboard image exceeding {LocalMediaStore.MaxBytes} bytes.");
+            NoticeRaised?.Invoke("Clipboard image exceeded 15 MB and was not synced.");
+            return;
+        }
+
+        if (!LocalMediaStore.TryNormalizeMimeType(mimeType, out var normalizedMime, out _))
+        {
+            _log?.Warn($"Skipped clipboard image with unsupported MIME type '{mimeType}'.");
+            return;
+        }
+
+        var hash = LocalMediaStore.ComputeHashHex(imageBytes);
+        if (!forcePushFromHistory && _echoSuppressor.ShouldIgnoreLocalChange(hash))
+        {
+            return;
+        }
+
+        _echoSuppressor.RecordLocalCopy(hash);
+        var nowMs = _clockMs();
+        var mediaId = Guid.NewGuid().ToString();
+
+        var saved = _mediaStore.Save(mediaId, normalizedMime, imageBytes, hash);
+
+        var seq = _historyStore.AllocateNextSeq(_localDeviceId);
+        var item = new ClipItem(
+            Id: Guid.NewGuid().ToString(),
+            OriginDeviceId: _localDeviceId,
+            Seq: seq,
+            ContentType: ContentType.Image,
+            Text: string.Empty,
+            ContentHash: saved.ContentHash,
+            CreatedAtMs: nowMs,
+            IsPinned: false,
+            IsDeleted: false,
+            DeletedAtMs: null,
+            UpdatedAtMs: nowMs,
+            MediaId: saved.MediaId,
+            MimeType: saved.MimeType,
+            ByteSize: saved.ByteSize,
+            Width: Math.Max(0, width),
+            Height: Math.Max(0, height));
+
+        var upsert = _historyStore.UpsertItem(item);
+        if (upsert.Inserted || upsert.Deduplicated)
+        {
+            HistoryChanged?.Invoke();
+        }
+
+        if (upsert.SkippedByWatermark)
+        {
+            DeleteMediaIfUnreferenced(saved.MediaId);
+            return;
+        }
+
+        var pushJson = BuildImageClipPushJson(item);
+        DispatchSend(pushJson);
+    }
+
+    /// <summary>
     /// Validates and handles an incoming v1 JSON protocol message.
     /// Throws <see cref="ProtocolViolationException"/> (<c>4001</c>–<c>4004</c>) on contract violations.
     /// </summary>
@@ -653,10 +802,16 @@ public sealed class SyncEngine
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
 
+        var mediaId = _historyStore.GetMediaId(id);
         var nowMs = _clockMs();
         if (!_historyStore.DeleteItem(id, nowMs))
         {
             return;
+        }
+
+        if (mediaId is not null)
+        {
+            DeleteMediaIfUnreferenced(mediaId);
         }
 
         HistoryChanged?.Invoke();
@@ -674,7 +829,9 @@ public sealed class SyncEngine
     public async Task ClearUnpinnedAsync()
     {
         var nowMs = _clockMs();
+        var candidateMediaIds = _historyStore.GetUnpinnedMediaIdsAtOrBefore(nowMs);
         _historyStore.ApplyClearUnpinned(nowMs, _localDeviceId);
+        DeleteMediaListIfUnreferenced(candidateMediaIds);
         HistoryChanged?.Invoke();
         _ = await SendIfConnectedAsync(BuildClearUnpinnedJson(nowMs, _localDeviceId)).ConfigureAwait(false);
     }
@@ -685,16 +842,22 @@ public sealed class SyncEngine
         var originDeviceId = GetRequiredNonEmptyString(root, "origin_device_id");
         var contentTypeStr = GetRequiredNonEmptyString(root, "content_type");
         var persistInHistory = GetRequiredBoolean(root, "persist_in_history");
-        var rawText = GetRequiredString(root, "text");
         var createdAtMs = GetRequiredInt64(root, "created_at_ms");
 
         if (!TryParseWireContentType(contentTypeStr, out var contentType))
         {
-            // Schema v1 Section 8: safely ignore unknown future content types (e.g. "image") without dropping the socket.
+            // Schema v1 Section 8: safely ignore unknown future content types without dropping the socket.
             _log?.Info($"Ignored clip_push '{id}' with unsupported content_type '{contentTypeStr}'.");
             return;
         }
 
+        if (contentType == ContentType.Image)
+        {
+            await HandleImageClipPushAsync(root, id, originDeviceId, createdAtMs, sendAsync).ConfigureAwait(false);
+            return;
+        }
+
+        var rawText = GetRequiredString(root, "text");
         var normalized = TextClassifier.NormalizeNewlines(rawText);
         if (Encoding.UTF8.GetByteCount(normalized) > TextClassifier.MaxBytes)
         {
@@ -769,6 +932,101 @@ public sealed class SyncEngine
         await sendAsync(BuildAckJson(item.Id, item.OriginDeviceId, item.Seq)).ConfigureAwait(false);
     }
 
+    private async Task HandleImageClipPushAsync(
+        JsonElement root,
+        string id,
+        string originDeviceId,
+        long createdAtMs,
+        Func<string, Task> sendAsync)
+    {
+        var seq = GetRequiredInt64(root, "seq");
+        if (seq <= 0)
+        {
+            throw new ProtocolViolationException(4004, "Persisted image clip_push requires a positive seq.");
+        }
+
+        var mediaId = GetRequiredNonEmptyString(root, "media_id");
+        if (!LocalMediaStore.ValidateMediaId(mediaId))
+        {
+            throw new ProtocolViolationException(4004, "Invalid media_id format.");
+        }
+
+        var rawMime = GetRequiredNonEmptyString(root, "mime_type");
+        if (!LocalMediaStore.TryNormalizeMimeType(rawMime, out var mimeType, out _))
+        {
+            throw new ProtocolViolationException(4004, $"Unsupported image mime_type '{rawMime}'.");
+        }
+
+        var byteSize = GetRequiredInt64(root, "byte_size");
+        if (byteSize <= 0)
+        {
+            throw new ProtocolViolationException(4004, "Image byte_size must be positive.");
+        }
+
+        if (byteSize > LocalMediaStore.MaxBytes)
+        {
+            throw new ProtocolViolationException(4003, $"Image byte_size exceeded {LocalMediaStore.MaxBytes} bytes.");
+        }
+
+        var width = GetOptionalNonNegativeInt32(root, "width");
+        var height = GetOptionalNonNegativeInt32(root, "height");
+        var hash = GetRequiredNonEmptyString(root, "content_hash").ToLowerInvariant();
+        if (!IsSha256Hex(hash))
+        {
+            throw new ProtocolViolationException(4004, "Invalid image content_hash.");
+        }
+
+        var item = new ClipItem(
+            Id: id,
+            OriginDeviceId: originDeviceId,
+            Seq: seq,
+            ContentType: ContentType.Image,
+            Text: string.Empty,
+            ContentHash: hash,
+            CreatedAtMs: createdAtMs,
+            IsPinned: false,
+            IsDeleted: false,
+            DeletedAtMs: null,
+            UpdatedAtMs: createdAtMs,
+            MediaId: mediaId,
+            MimeType: mimeType,
+            ByteSize: byteSize,
+            Width: width,
+            Height: height);
+
+        var prevAckedSeq = _historyStore.GetLastAckedSeq(originDeviceId);
+        var seenInRecentRing = WasRecentlySeen(id, originDeviceId, seq);
+
+        var result = _historyStore.UpsertItem(item);
+        _historyStore.AdvanceAckedSeq(originDeviceId, seq);
+        RecordRecentlySeen(id, originDeviceId, seq);
+
+        var matchesExistingRow =
+            result.Deduplicated &&
+            result.Item is not null &&
+            (string.Equals(result.Item.Id, item.Id, StringComparison.Ordinal) ||
+             (string.Equals(result.Item.OriginDeviceId, item.OriginDeviceId, StringComparison.Ordinal) &&
+              result.Item.Seq == item.Seq));
+
+        var isExactReplay =
+            matchesExistingRow ||
+            seenInRecentRing ||
+            (result.Deduplicated && seq <= prevAckedSeq);
+
+        if (result.Inserted || (result.Deduplicated && !isExactReplay))
+        {
+            HistoryChanged?.Invoke();
+        }
+
+        if (!IsPaused && !isExactReplay && !result.SkippedByWatermark)
+        {
+            _echoSuppressor.RecordRemoteWrite(hash);
+            RemoteImageApplyRequested?.Invoke(item, true);
+        }
+
+        await sendAsync(BuildAckJson(item.Id, item.OriginDeviceId, item.Seq)).ConfigureAwait(false);
+    }
+
     private void HandleAck(JsonElement root)
     {
         var originDeviceId = GetRequiredNonEmptyString(root, "origin_device_id");
@@ -807,7 +1065,6 @@ public sealed class SyncEngine
             }
 
             var contentTypeStr = GetRequiredNonEmptyString(entry, "content_type");
-            var rawText = GetRequiredString(entry, "text");
             var createdAtMs = GetRequiredInt64(entry, "created_at_ms");
             var isPinned = GetRequiredBoolean(entry, "is_pinned");
 
@@ -822,24 +1079,78 @@ public sealed class SyncEngine
                 continue;
             }
 
-            var normalized = TextClassifier.NormalizeNewlines(rawText);
-            if (Encoding.UTF8.GetByteCount(normalized) > TextClassifier.MaxBytes)
+            ClipItem item;
+            if (contentType == ContentType.Image)
             {
-                throw new ProtocolViolationException(4003, $"history_batch item text exceeded {TextClassifier.MaxBytes} UTF-8 bytes.");
-            }
+                var mediaId = GetRequiredNonEmptyString(entry, "media_id");
+                if (!LocalMediaStore.ValidateMediaId(mediaId))
+                {
+                    throw new ProtocolViolationException(4004, "Invalid media_id format in history_batch.");
+                }
 
-            var item = new ClipItem(
-                Id: id,
-                OriginDeviceId: originDeviceId,
-                Seq: seq,
-                ContentType: contentType,
-                Text: normalized,
-                ContentHash: TextClassifier.ComputeHash(normalized),
-                CreatedAtMs: createdAtMs,
-                IsPinned: isPinned,
-                IsDeleted: false,
-                DeletedAtMs: null,
-                UpdatedAtMs: createdAtMs);
+                var rawMime = GetRequiredNonEmptyString(entry, "mime_type");
+                if (!LocalMediaStore.TryNormalizeMimeType(rawMime, out var mimeType, out _))
+                {
+                    throw new ProtocolViolationException(4004, $"Unsupported image mime_type '{rawMime}' in history_batch.");
+                }
+
+                var byteSize = GetRequiredInt64(entry, "byte_size");
+                if (byteSize <= 0)
+                {
+                    throw new ProtocolViolationException(4004, "Image byte_size must be positive in history_batch.");
+                }
+
+                if (byteSize > LocalMediaStore.MaxBytes)
+                {
+                    throw new ProtocolViolationException(4003, $"history_batch image byte_size exceeded {LocalMediaStore.MaxBytes} bytes.");
+                }
+
+                var hash = GetRequiredNonEmptyString(entry, "content_hash").ToLowerInvariant();
+                if (!IsSha256Hex(hash))
+                {
+                    throw new ProtocolViolationException(4004, "Invalid image content_hash in history_batch.");
+                }
+
+                item = new ClipItem(
+                    Id: id,
+                    OriginDeviceId: originDeviceId,
+                    Seq: seq,
+                    ContentType: ContentType.Image,
+                    Text: string.Empty,
+                    ContentHash: hash,
+                    CreatedAtMs: createdAtMs,
+                    IsPinned: isPinned,
+                    IsDeleted: false,
+                    DeletedAtMs: null,
+                    UpdatedAtMs: createdAtMs,
+                    MediaId: mediaId,
+                    MimeType: mimeType,
+                    ByteSize: byteSize,
+                    Width: GetOptionalNonNegativeInt32(entry, "width"),
+                    Height: GetOptionalNonNegativeInt32(entry, "height"));
+            }
+            else
+            {
+                var rawText = GetRequiredString(entry, "text");
+                var normalized = TextClassifier.NormalizeNewlines(rawText);
+                if (Encoding.UTF8.GetByteCount(normalized) > TextClassifier.MaxBytes)
+                {
+                    throw new ProtocolViolationException(4003, $"history_batch item text exceeded {TextClassifier.MaxBytes} UTF-8 bytes.");
+                }
+
+                item = new ClipItem(
+                    Id: id,
+                    OriginDeviceId: originDeviceId,
+                    Seq: seq,
+                    ContentType: contentType,
+                    Text: normalized,
+                    ContentHash: TextClassifier.ComputeHash(normalized),
+                    CreatedAtMs: createdAtMs,
+                    IsPinned: isPinned,
+                    IsDeleted: false,
+                    DeletedAtMs: null,
+                    UpdatedAtMs: createdAtMs);
+            }
 
             var result = _historyStore.UpsertItem(item);
             if (result.Inserted || result.Deduplicated)
@@ -881,9 +1192,15 @@ public sealed class SyncEngine
     {
         var id = GetRequiredNonEmptyString(root, "id");
         var deletedAtMs = GetRequiredInt64(root, "deleted_at_ms");
+        var mediaId = _historyStore.GetMediaId(id);
 
         if (_historyStore.DeleteItem(id, deletedAtMs))
         {
+            if (mediaId is not null)
+            {
+                DeleteMediaIfUnreferenced(mediaId);
+            }
+
             HistoryChanged?.Invoke();
         }
     }
@@ -892,8 +1209,10 @@ public sealed class SyncEngine
     {
         var clearedBeforeMs = GetRequiredInt64(root, "cleared_before_ms");
         var originDeviceId = GetRequiredNonEmptyString(root, "origin_device_id");
+        var candidateMediaIds = _historyStore.GetUnpinnedMediaIdsAtOrBefore(clearedBeforeMs);
 
         _historyStore.ApplyClearUnpinned(clearedBeforeMs, originDeviceId);
+        DeleteMediaListIfUnreferenced(candidateMediaIds);
         HistoryChanged?.Invoke();
     }
 
@@ -1017,17 +1336,34 @@ public sealed class SyncEngine
 
         foreach (var item in activeItems)
         {
-            var wireItemBytes = JsonSerializer.SerializeToUtf8Bytes(new
-            {
-                id = item.Id,
-                origin_device_id = item.OriginDeviceId,
-                seq = item.Seq,
-                content_type = ToWireContentType(item.ContentType),
-                text = item.Text,
-                content_hash = item.ContentHash,
-                created_at_ms = item.CreatedAtMs,
-                is_pinned = item.IsPinned
-            }, JsonOptions);
+            var wireItemBytes = item.ContentType == ContentType.Image
+                ? JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    id = item.Id,
+                    origin_device_id = item.OriginDeviceId,
+                    seq = item.Seq,
+                    content_type = "image",
+                    text = string.Empty,
+                    media_id = item.MediaId,
+                    mime_type = item.MimeType,
+                    byte_size = item.ByteSize,
+                    width = item.Width,
+                    height = item.Height,
+                    content_hash = item.ContentHash,
+                    created_at_ms = item.CreatedAtMs,
+                    is_pinned = item.IsPinned
+                }, JsonOptions)
+                : JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    id = item.Id,
+                    origin_device_id = item.OriginDeviceId,
+                    seq = item.Seq,
+                    content_type = ToWireContentType(item.ContentType),
+                    text = item.Text,
+                    content_hash = item.ContentHash,
+                    created_at_ms = item.CreatedAtMs,
+                    is_pinned = item.IsPinned
+                }, JsonOptions);
 
             var singleMessageBytes = HistoryBatchPrefixUtf8.Length + wireItemBytes.Length + HistoryBatchSuffixUtf8.Length;
             if (singleMessageBytes > ClipBridgeWsServer.MaxFrameBytes)
@@ -1425,11 +1761,96 @@ public sealed class SyncEngine
         return prop.GetBoolean();
     }
 
+    private static string BuildImageClipPushJson(ClipItem item) =>
+        JsonSerializer.Serialize(new
+        {
+            v = ProtocolVersion,
+            type = "clip_push",
+            id = item.Id,
+            seq = item.Seq,
+            origin_device_id = item.OriginDeviceId,
+            content_type = "image",
+            persist_in_history = true,
+            text = string.Empty,
+            media_id = item.MediaId,
+            mime_type = item.MimeType,
+            byte_size = item.ByteSize,
+            width = item.Width,
+            height = item.Height,
+            content_hash = item.ContentHash,
+            created_at_ms = item.CreatedAtMs
+        }, JsonOptions);
+
+    private void DeleteMediaIfUnreferenced(string mediaId)
+    {
+        if (_mediaStore is null || !LocalMediaStore.ValidateMediaId(mediaId))
+        {
+            return;
+        }
+
+        var referenced = _historyStore.GetReferencedMediaIds();
+        if (!referenced.Contains(mediaId))
+        {
+            _mediaStore.Delete(mediaId);
+        }
+    }
+
+    private void DeleteMediaListIfUnreferenced(IReadOnlyList<string> candidateMediaIds)
+    {
+        if (_mediaStore is null || candidateMediaIds.Count == 0)
+        {
+            return;
+        }
+
+        var referenced = _historyStore.GetReferencedMediaIds();
+        foreach (var mediaId in candidateMediaIds)
+        {
+            if (!referenced.Contains(mediaId))
+            {
+                _mediaStore.Delete(mediaId);
+            }
+        }
+    }
+
+    private static int GetOptionalNonNegativeInt32(JsonElement element, string propertyName)
+    {
+        if (!element.TryGetProperty(propertyName, out var prop) || prop.ValueKind == JsonValueKind.Null)
+        {
+            return 0;
+        }
+
+        if (prop.ValueKind != JsonValueKind.Number || !prop.TryGetInt32(out var value) || value < 0)
+        {
+            throw new ProtocolViolationException(4004, $"Invalid non-negative integer field '{propertyName}'.");
+        }
+
+        return value;
+    }
+
+    private static bool IsSha256Hex(string value)
+    {
+        if (value.Length != 64)
+        {
+            return false;
+        }
+
+        foreach (var ch in value)
+        {
+            if (!char.IsAsciiHexDigitLower(ch))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static string ToWireContentType(ContentType contentType) => contentType switch
     {
         ContentType.Text => "text",
         ContentType.Url => "url",
         ContentType.Otp => "otp",
+        ContentType.Image => "image",
         _ => throw new ArgumentOutOfRangeException(nameof(contentType), contentType, "Unsupported content type.")
     };
 
@@ -1445,6 +1866,9 @@ public sealed class SyncEngine
                 return true;
             case "otp":
                 contentType = ContentType.Otp;
+                return true;
+            case "image":
+                contentType = ContentType.Image;
                 return true;
             default:
                 contentType = default;

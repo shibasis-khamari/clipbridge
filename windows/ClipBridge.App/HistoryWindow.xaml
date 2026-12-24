@@ -236,6 +236,11 @@
                          GroupName="HistoryFilter"
                          Style="{StaticResource FilterPillStyle}"
                          Checked="OnFilterChanged" />
+            <RadioButton x:Name="FilterImagesRadio"
+                         Content="Images"
+                         GroupName="HistoryFilter"
+                         Style="{StaticResource FilterPillStyle}"
+                         Checked="OnFilterChanged" />
             <RadioButton x:Name="FilterPinnedRadio"
                          Content="Pinned"
                          GroupName="HistoryFilter"
@@ -284,7 +289,34 @@
                                            LineHeight="18"
                                            MaxHeight="36"
                                            TextWrapping="Wrap"
-                                           TextTrimming="CharacterEllipsis" />
+                                           TextTrimming="CharacterEllipsis"
+                                           Visibility="{Binding IsTextOrUrl, Converter={StaticResource BoolToVis}}" />
+
+                                <StackPanel Orientation="Horizontal"
+                                            Visibility="{Binding IsImage, Converter={StaticResource BoolToVis}}">
+                                    <Border CornerRadius="6"
+                                            BorderBrush="{DynamicResource BorderBrush}"
+                                            BorderThickness="1"
+                                            Background="{DynamicResource WindowBg}"
+                                            ClipToBounds="True"
+                                            Margin="0,0,10,0">
+                                        <Image Source="{Binding Thumbnail}"
+                                               Height="64"
+                                               MaxWidth="160"
+                                               Stretch="Uniform"
+                                               RenderOptions.BitmapScalingMode="HighQuality" />
+                                    </Border>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="Image"
+                                                   Foreground="{DynamicResource PrimaryText}"
+                                                   FontSize="13"
+                                                   FontWeight="Medium" />
+                                        <TextBlock Text="{Binding ImageMetaText}"
+                                                   Foreground="{DynamicResource SecondaryText}"
+                                                   FontSize="11.5"
+                                                   Margin="0,2,0,0" />
+                                    </StackPanel>
+                                </StackPanel>
 
                                 <Grid Margin="0,8,0,0">
                                     <Grid.ColumnDefinitions>
@@ -330,6 +362,18 @@
                                                 Margin="0,0,6,0"
                                                 Visibility="{Binding IsUrl, Converter={StaticResource BoolToVis}}">
                                             <TextBlock Text="Link"
+                                                       FontSize="11"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource AccentSoftText}" />
+                                        </Border>
+
+                                        <!-- Image badge -->
+                                        <Border Background="{DynamicResource AccentSoftBg}"
+                                                CornerRadius="4"
+                                                Padding="6,2"
+                                                Margin="0,0,6,0"
+                                                Visibility="{Binding IsImage, Converter={StaticResource BoolToVis}}">
+                                            <TextBlock Text="Image"
                                                        FontSize="11"
                                                        FontWeight="SemiBold"
                                                        Foreground="{DynamicResource AccentSoftText}" />

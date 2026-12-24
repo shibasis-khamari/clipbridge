@@ -417,4 +417,94 @@ public sealed class HistoryStoreTests : IDisposable
         Assert.Contains("ix_items_deleted_pinned_created", indexNames);
         Assert.Contains("ix_items_origin_updated", indexNames);
     }
+
+    [Fact]
+    public void MigrateV1ToV2_PreservesExistingRows_AllowsImageInsert_AndFiltersImages()
+    {
+        var dbPath = CreateDbPath("v1-legacy.db");
+
+        // Seed a strict v1 schema with CHECK (content_type IN ('text', 'url')) and no media columns.
+        using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE items (
+                    id TEXT PRIMARY KEY,
+                    origin_device_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    content_type TEXT NOT NULL CHECK (content_type IN ('text', 'url')),
+                    text TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    is_pinned INTEGER NOT NULL,
+                    is_deleted INTEGER NOT NULL,
+                    deleted_at_ms INTEGER NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO items VALUES (
+                    'legacy-1', 'laptop-1', 1, 'text', 'hello v1', 'hash-v1',
+                    1000, 1, 0, NULL, 1000
+                );
+                INSERT INTO items VALUES (
+                    'legacy-2', 'phone-1', 1, 'url', 'https://example.com', 'hash-v2',
+                    2000, 0, 0, NULL, 2000
+                );
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var store = new HistoryStore(dbPath);
+        store.Initialize();
+
+        var mediaId = Guid.NewGuid().ToString();
+        var pinnedMediaId = Guid.NewGuid().ToString();
+        var imageItem = new ClipItem(
+            Id: "img-1",
+            OriginDeviceId: "phone-1",
+            Seq: 2,
+            ContentType: ContentType.Image,
+            Text: string.Empty,
+            ContentHash: new string('a', 64),
+            CreatedAtMs: 3000,
+            IsPinned: false,
+            IsDeleted: false,
+            DeletedAtMs: null,
+            UpdatedAtMs: 3000,
+            MediaId: mediaId,
+            MimeType: "image/png",
+            ByteSize: 4096,
+            Width: 1080,
+            Height: 2400);
+        var pinnedImage = imageItem with
+        {
+            Id = "img-2",
+            Seq = 3,
+            ContentHash = new string('b', 64),
+            CreatedAtMs = 4000,
+            UpdatedAtMs = 4000,
+            IsPinned = true,
+            MediaId = pinnedMediaId
+        };
+
+        Assert.True(store.UpsertItem(imageItem).Inserted);
+        Assert.True(store.UpsertItem(pinnedImage).Inserted);
+
+        var all = store.Search(string.Empty, HistoryFilter.All);
+        Assert.Equal(4, all.Count);
+        Assert.Contains(all, x => x.Id == "legacy-1" && x.Text == "hello v1" && x.IsPinned);
+        Assert.Contains(all, x => x.Id == "legacy-2" && x.ContentType == ContentType.Url);
+
+        var images = store.Search(string.Empty, HistoryFilter.Images);
+        Assert.Equal(2, images.Count);
+        Assert.Equal(pinnedMediaId, images[0].MediaId);
+        Assert.Equal("image/png", images[0].MimeType);
+        Assert.Equal(4096, images[0].ByteSize);
+        Assert.Equal(1080, images[0].Width);
+        Assert.Equal(2400, images[0].Height);
+
+        Assert.Equal([pinnedMediaId], store.GetPinnedMediaIds());
+        Assert.Equal(2, store.GetReferencedMediaIds().Count);
+        Assert.Equal(mediaId, store.GetMediaId("img-1"));
+    }
 }

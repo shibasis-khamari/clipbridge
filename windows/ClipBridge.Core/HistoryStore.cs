@@ -21,7 +21,7 @@ public sealed class HistoryStore : IDisposable
     private const long MillisPerDay = 86_400_000L;
 
     private const string ItemColumns =
-        "id, origin_device_id, seq, content_type, text, content_hash, created_at_ms, is_pinned, is_deleted, deleted_at_ms, updated_at_ms";
+        "id, origin_device_id, seq, content_type, text, content_hash, created_at_ms, is_pinned, is_deleted, deleted_at_ms, updated_at_ms, media_id, mime_type, byte_size, width, height";
 
     private readonly string _dbPath;
     private readonly Lock _gate = new();
@@ -81,46 +81,7 @@ public sealed class HistoryStore : IDisposable
                 }
 
                 using var tx = connection.BeginTransaction();
-                using (var schemaCmd = connection.CreateCommand())
-                {
-                    schemaCmd.Transaction = tx;
-                    schemaCmd.CommandText = """
-                        CREATE TABLE IF NOT EXISTS items (
-                            id TEXT PRIMARY KEY,
-                            origin_device_id TEXT NOT NULL,
-                            seq INTEGER NOT NULL,
-                            content_type TEXT NOT NULL CHECK (content_type IN ('text', 'url')),
-                            text TEXT NOT NULL,
-                            content_hash TEXT NOT NULL,
-                            created_at_ms INTEGER NOT NULL,
-                            is_pinned INTEGER NOT NULL,
-                            is_deleted INTEGER NOT NULL,
-                            deleted_at_ms INTEGER NULL,
-                            updated_at_ms INTEGER NOT NULL
-                        );
-
-                        CREATE UNIQUE INDEX IF NOT EXISTS ix_items_origin_seq
-                            ON items (origin_device_id, seq);
-
-                        CREATE INDEX IF NOT EXISTS ix_items_deleted_pinned_created
-                            ON items (is_deleted, is_pinned, created_at_ms DESC);
-
-                        CREATE INDEX IF NOT EXISTS ix_items_origin_updated
-                            ON items (origin_device_id, updated_at_ms);
-
-                        CREATE TABLE IF NOT EXISTS sync_state (
-                            peer_device_id TEXT PRIMARY KEY,
-                            last_acked_seq INTEGER NOT NULL,
-                            last_cleared_before_ms INTEGER NOT NULL
-                        );
-
-                        CREATE TABLE IF NOT EXISTS local_meta (
-                            key TEXT PRIMARY KEY,
-                            int_value INTEGER NOT NULL
-                        );
-                        """;
-                    schemaCmd.ExecuteNonQuery();
-                }
+                EnsureSchemaAndMigrateV2(connection, tx);
 
                 tx.Commit();
                 _connection = connection;
@@ -172,6 +133,10 @@ public sealed class HistoryStore : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(item.OriginDeviceId);
         ArgumentNullException.ThrowIfNull(item.Text);
         ArgumentException.ThrowIfNullOrWhiteSpace(item.ContentHash);
+        if (item.ContentType == ContentType.Image && !LocalMediaStore.ValidateMediaId(item.MediaId))
+        {
+            throw new ArgumentException("Image items require a valid media_id.", nameof(item));
+        }
 
         return ExecuteInTransaction((conn, tx) =>
         {
@@ -227,10 +192,12 @@ public sealed class HistoryStore : IDisposable
             insertCmd.CommandText = """
                 INSERT INTO items (
                     id, origin_device_id, seq, content_type, text, content_hash,
-                    created_at_ms, is_pinned, is_deleted, deleted_at_ms, updated_at_ms
+                    created_at_ms, is_pinned, is_deleted, deleted_at_ms, updated_at_ms,
+                    media_id, mime_type, byte_size, width, height
                 ) VALUES (
                     $id, $originDeviceId, $seq, $contentType, $text, $contentHash,
-                    $createdAtMs, $isPinned, $isDeleted, $deletedAtMs, $updatedAtMs
+                    $createdAtMs, $isPinned, $isDeleted, $deletedAtMs, $updatedAtMs,
+                    $mediaId, $mimeType, $byteSize, $width, $height
                 );
                 """;
             insertCmd.Parameters.AddWithValue("$id", item.Id);
@@ -244,6 +211,11 @@ public sealed class HistoryStore : IDisposable
             insertCmd.Parameters.AddWithValue("$isDeleted", item.IsDeleted ? 1 : 0);
             insertCmd.Parameters.AddWithValue("$deletedAtMs", item.DeletedAtMs.HasValue ? item.DeletedAtMs.Value : DBNull.Value);
             insertCmd.Parameters.AddWithValue("$updatedAtMs", item.UpdatedAtMs);
+            insertCmd.Parameters.AddWithValue("$mediaId", item.MediaId is null ? DBNull.Value : item.MediaId);
+            insertCmd.Parameters.AddWithValue("$mimeType", item.MimeType is null ? DBNull.Value : item.MimeType);
+            insertCmd.Parameters.AddWithValue("$byteSize", item.ByteSize);
+            insertCmd.Parameters.AddWithValue("$width", item.Width);
+            insertCmd.Parameters.AddWithValue("$height", item.Height);
             insertCmd.ExecuteNonQuery();
 
             return new UpsertResult(Inserted: true, Deduplicated: false, SkippedByWatermark: false, Item: item);
@@ -480,6 +452,7 @@ public sealed class HistoryStore : IDisposable
             {
                 HistoryFilter.All => string.Empty,
                 HistoryFilter.Links => " AND content_type = 'url'",
+                HistoryFilter.Images => " AND content_type = 'image'",
                 HistoryFilter.Pinned => " AND is_pinned = 1",
                 _ => throw new ArgumentOutOfRangeException(nameof(filter), filter, "Unsupported history filter.")
             };
@@ -503,6 +476,93 @@ public sealed class HistoryStore : IDisposable
 
             cmd.Parameters.AddWithValue("$limit", limit);
             return ReadClipItems(cmd);
+        }
+    }
+
+    /// <summary>
+    /// Returns all <c>media_id</c> values belonging to active pinned image items.
+    /// </summary>
+    public IReadOnlySet<string> GetPinnedMediaIds()
+    {
+        lock (_gate)
+        {
+            var conn = GetConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT DISTINCT media_id
+                FROM items
+                WHERE is_deleted = 0
+                  AND is_pinned = 1
+                  AND media_id IS NOT NULL;
+                """;
+            return ReadStringSet(cmd);
+        }
+    }
+
+    /// <summary>
+    /// Returns all <c>media_id</c> values belonging to active (non-deleted) image items.
+    /// </summary>
+    public IReadOnlySet<string> GetReferencedMediaIds()
+    {
+        lock (_gate)
+        {
+            var conn = GetConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT DISTINCT media_id
+                FROM items
+                WHERE is_deleted = 0
+                  AND media_id IS NOT NULL;
+                """;
+            return ReadStringSet(cmd);
+        }
+    }
+
+    /// <summary>
+    /// Returns the <c>media_id</c> associated with <paramref name="id"/>, or <c>null</c> if none.
+    /// </summary>
+    public string? GetMediaId(string id)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+
+        lock (_gate)
+        {
+            var conn = GetConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT media_id FROM items WHERE id = $id LIMIT 1;";
+            cmd.Parameters.AddWithValue("$id", id);
+            var result = cmd.ExecuteScalar();
+            return result is null || result == DBNull.Value ? null : Convert.ToString(result);
+        }
+    }
+
+    /// <summary>
+    /// Returns <c>media_id</c> values of active non-pinned items created at or before <paramref name="clearedBeforeMs"/>.
+    /// </summary>
+    public IReadOnlyList<string> GetUnpinnedMediaIdsAtOrBefore(long clearedBeforeMs)
+    {
+        lock (_gate)
+        {
+            var conn = GetConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT DISTINCT media_id
+                FROM items
+                WHERE is_deleted = 0
+                  AND is_pinned = 0
+                  AND media_id IS NOT NULL
+                  AND created_at_ms <= $clearedBeforeMs;
+                """;
+            cmd.Parameters.AddWithValue("$clearedBeforeMs", clearedBeforeMs);
+
+            var list = new List<string>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(reader.GetString(0));
+            }
+
+            return list;
         }
     }
 
@@ -671,6 +731,181 @@ public sealed class HistoryStore : IDisposable
         return items;
     }
 
+    private static void EnsureSchemaAndMigrateV2(SqliteConnection conn, SqliteTransaction tx)
+    {
+        string? existingItemsSql;
+        using (var checkCmd = conn.CreateCommand())
+        {
+            checkCmd.Transaction = tx;
+            checkCmd.CommandText = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items' LIMIT 1;";
+            var scalar = checkCmd.ExecuteScalar();
+            existingItemsSql = scalar is null || scalar == DBNull.Value ? null : Convert.ToString(scalar);
+        }
+
+        if (existingItemsSql is null)
+        {
+            using var createCmd = conn.CreateCommand();
+            createCmd.Transaction = tx;
+            createCmd.CommandText = """
+                CREATE TABLE IF NOT EXISTS items (
+                    id TEXT PRIMARY KEY,
+                    origin_device_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    content_type TEXT NOT NULL CHECK (content_type IN ('text', 'url', 'image')),
+                    text TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    is_pinned INTEGER NOT NULL,
+                    is_deleted INTEGER NOT NULL,
+                    deleted_at_ms INTEGER NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    media_id TEXT NULL,
+                    mime_type TEXT NULL,
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0
+                );
+                """;
+            createCmd.ExecuteNonQuery();
+        }
+        else
+        {
+            var existingColumns = GetTableColumns(conn, tx, "items");
+            var needsRecreateForCheck = !existingItemsSql.Contains("'image'", StringComparison.OrdinalIgnoreCase);
+            var hasAllMediaCols =
+                existingColumns.Contains("media_id") &&
+                existingColumns.Contains("mime_type") &&
+                existingColumns.Contains("byte_size") &&
+                existingColumns.Contains("width") &&
+                existingColumns.Contains("height");
+
+            if (needsRecreateForCheck)
+            {
+                var mediaIdSelect = existingColumns.Contains("media_id") ? "media_id" : "NULL";
+                var mimeTypeSelect = existingColumns.Contains("mime_type") ? "mime_type" : "NULL";
+                var byteSizeSelect = existingColumns.Contains("byte_size") ? "byte_size" : "0";
+                var widthSelect = existingColumns.Contains("width") ? "width" : "0";
+                var heightSelect = existingColumns.Contains("height") ? "height" : "0";
+
+                using var migrateCmd = conn.CreateCommand();
+                migrateCmd.Transaction = tx;
+                migrateCmd.CommandText = $"""
+                    CREATE TABLE items_v2 (
+                        id TEXT PRIMARY KEY,
+                        origin_device_id TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        content_type TEXT NOT NULL CHECK (content_type IN ('text', 'url', 'image')),
+                        text TEXT NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        created_at_ms INTEGER NOT NULL,
+                        is_pinned INTEGER NOT NULL,
+                        is_deleted INTEGER NOT NULL,
+                        deleted_at_ms INTEGER NULL,
+                        updated_at_ms INTEGER NOT NULL,
+                        media_id TEXT NULL,
+                        mime_type TEXT NULL,
+                        byte_size INTEGER NOT NULL DEFAULT 0,
+                        width INTEGER NOT NULL DEFAULT 0,
+                        height INTEGER NOT NULL DEFAULT 0
+                    );
+
+                    INSERT INTO items_v2 (
+                        id, origin_device_id, seq, content_type, text, content_hash,
+                        created_at_ms, is_pinned, is_deleted, deleted_at_ms, updated_at_ms,
+                        media_id, mime_type, byte_size, width, height
+                    )
+                    SELECT
+                        id, origin_device_id, seq, content_type, text, content_hash,
+                        created_at_ms, is_pinned, is_deleted, deleted_at_ms, updated_at_ms,
+                        {mediaIdSelect}, {mimeTypeSelect}, {byteSizeSelect}, {widthSelect}, {heightSelect}
+                    FROM items;
+
+                    DROP TABLE items;
+                    ALTER TABLE items_v2 RENAME TO items;
+                    """;
+                migrateCmd.ExecuteNonQuery();
+            }
+            else if (!hasAllMediaCols)
+            {
+                AddColumnIfMissing(conn, tx, existingColumns, "media_id", "TEXT NULL");
+                AddColumnIfMissing(conn, tx, existingColumns, "mime_type", "TEXT NULL");
+                AddColumnIfMissing(conn, tx, existingColumns, "byte_size", "INTEGER NOT NULL DEFAULT 0");
+                AddColumnIfMissing(conn, tx, existingColumns, "width", "INTEGER NOT NULL DEFAULT 0");
+                AddColumnIfMissing(conn, tx, existingColumns, "height", "INTEGER NOT NULL DEFAULT 0");
+            }
+        }
+
+        using var idxCmd = conn.CreateCommand();
+        idxCmd.Transaction = tx;
+        idxCmd.CommandText = """
+            CREATE UNIQUE INDEX IF NOT EXISTS ix_items_origin_seq
+                ON items (origin_device_id, seq);
+
+            CREATE INDEX IF NOT EXISTS ix_items_deleted_pinned_created
+                ON items (is_deleted, is_pinned, created_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_items_origin_updated
+                ON items (origin_device_id, updated_at_ms);
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                peer_device_id TEXT PRIMARY KEY,
+                last_acked_seq INTEGER NOT NULL,
+                last_cleared_before_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS local_meta (
+                key TEXT PRIMARY KEY,
+                int_value INTEGER NOT NULL
+            );
+            """;
+        idxCmd.ExecuteNonQuery();
+    }
+
+    private static HashSet<string> GetTableColumns(SqliteConnection conn, SqliteTransaction tx, string tableName)
+    {
+        var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"PRAGMA table_info({tableName});";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            cols.Add(reader.GetString(1));
+        }
+
+        return cols;
+    }
+
+    private static void AddColumnIfMissing(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        HashSet<string> existingColumns,
+        string name,
+        string definition)
+    {
+        if (existingColumns.Contains(name))
+        {
+            return;
+        }
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"ALTER TABLE items ADD COLUMN {name} {definition};";
+        cmd.ExecuteNonQuery();
+    }
+
+    private static HashSet<string> ReadStringSet(SqliteCommand cmd)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            set.Add(reader.GetString(0));
+        }
+
+        return set;
+    }
+
     private static ClipItem ReadClipItem(SqliteDataReader reader)
     {
         var contentTypeStr = reader.GetString(3);
@@ -678,6 +913,7 @@ public sealed class HistoryStore : IDisposable
         {
             "text" => ContentType.Text,
             "url" => ContentType.Url,
+            "image" => ContentType.Image,
             _ => throw new InvalidOperationException($"Unsupported persisted content_type '{contentTypeStr}'.")
         };
 
@@ -692,13 +928,19 @@ public sealed class HistoryStore : IDisposable
             IsPinned: reader.GetInt64(7) != 0,
             IsDeleted: reader.GetInt64(8) != 0,
             DeletedAtMs: reader.IsDBNull(9) ? null : reader.GetInt64(9),
-            UpdatedAtMs: reader.GetInt64(10));
+            UpdatedAtMs: reader.GetInt64(10),
+            MediaId: reader.IsDBNull(11) ? null : reader.GetString(11),
+            MimeType: reader.IsDBNull(12) ? null : reader.GetString(12),
+            ByteSize: reader.IsDBNull(13) ? 0 : reader.GetInt64(13),
+            Width: reader.IsDBNull(14) ? 0 : reader.GetInt32(14),
+            Height: reader.IsDBNull(15) ? 0 : reader.GetInt32(15));
     }
 
     private static string ToDbContentType(ContentType contentType) => contentType switch
     {
         ContentType.Text => "text",
         ContentType.Url => "url",
-        _ => throw new ArgumentOutOfRangeException(nameof(contentType), contentType, "Only Text and Url items may be persisted.")
+        ContentType.Image => "image",
+        _ => throw new ArgumentOutOfRangeException(nameof(contentType), contentType, "Only Text, Url, and Image items may be persisted.")
     };
 }

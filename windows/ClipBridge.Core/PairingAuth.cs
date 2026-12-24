@@ -136,6 +136,75 @@ public static class PairingAuth
         return true;
     }
 
+    /// <summary>
+    /// Computes the lowercase hex HMAC-SHA256 for an HTTP media request over
+    /// "deviceId:METHOD:path:timestampMs".
+    /// </summary>
+    public static string ComputeHttpHmacHex(
+        string secretBase64,
+        string deviceId,
+        string method,
+        string path,
+        long timestampMs)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(secretBase64);
+        ArgumentException.ThrowIfNullOrEmpty(deviceId);
+        ArgumentException.ThrowIfNullOrEmpty(method);
+        ArgumentException.ThrowIfNullOrEmpty(path);
+
+        var key = Convert.FromBase64String(secretBase64);
+        return ComputeHttpHmacHexFromKey(key, deviceId, method.ToUpperInvariant(), path, timestampMs);
+    }
+
+    /// <summary>
+    /// Verifies an incoming HTTP media HMAC proof in constant time within the allowed clock skew window.
+    /// </summary>
+    public static bool VerifyHttpHmacConstantTime(
+        string secretBase64,
+        string deviceId,
+        string method,
+        string path,
+        long timestampMs,
+        string proofHex,
+        long nowMs,
+        long maxSkewMs = 300_000)
+    {
+        if (maxSkewMs < 0 ||
+            string.IsNullOrEmpty(secretBase64) ||
+            string.IsNullOrEmpty(deviceId) ||
+            string.IsNullOrEmpty(method) ||
+            string.IsNullOrEmpty(path) ||
+            string.IsNullOrEmpty(proofHex))
+        {
+            return false;
+        }
+
+        var skew = nowMs >= timestampMs
+            ? (ulong)nowMs - (ulong)timestampMs
+            : (ulong)timestampMs - (ulong)nowMs;
+
+        if (skew > (ulong)maxSkewMs)
+        {
+            return false;
+        }
+
+        byte[] key;
+        try
+        {
+            key = Convert.FromBase64String(secretBase64);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        var expectedHex = ComputeHttpHmacHexFromKey(key, deviceId, method.ToUpperInvariant(), path, timestampMs);
+        var expectedBytes = Encoding.UTF8.GetBytes(expectedHex);
+        var actualBytes = Encoding.UTF8.GetBytes(proofHex);
+
+        return CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
+    }
+
     private static string ComputeHmacHexFromKey(
         byte[] key,
         string deviceId,
@@ -143,6 +212,18 @@ public static class PairingAuth
         string nonceBase64)
     {
         var message = $"{deviceId}:{timestampMs.ToString(CultureInfo.InvariantCulture)}:{nonceBase64}";
+        var mac = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(message));
+        return Convert.ToHexStringLower(mac);
+    }
+
+    private static string ComputeHttpHmacHexFromKey(
+        byte[] key,
+        string deviceId,
+        string methodUpper,
+        string path,
+        long timestampMs)
+    {
+        var message = $"{deviceId}:{methodUpper}:{path}:{timestampMs.ToString(CultureInfo.InvariantCulture)}";
         var mac = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(message));
         return Convert.ToHexStringLower(mac);
     }

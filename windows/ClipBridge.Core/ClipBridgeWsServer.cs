@@ -33,6 +33,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
 
     private readonly SyncEngine _syncEngine;
     private readonly DiagnosticLog? _log;
+    private readonly LocalMediaStore? _mediaStore;
     private readonly bool _allowLoopbackForTesting;
     private readonly Lock _sessionGate = new();
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
@@ -62,7 +63,8 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         DiagnosticLog? log = null,
         bool allowLoopbackForTesting = false,
         int defaultPort = DefaultPort,
-        TimeSpan? handshakeTimeout = null)
+        TimeSpan? handshakeTimeout = null,
+        LocalMediaStore? mediaStore = null)
     {
         ArgumentNullException.ThrowIfNull(syncEngine);
         ArgumentOutOfRangeException.ThrowIfLessThan(defaultPort, 0);
@@ -74,6 +76,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
 
         _syncEngine = syncEngine;
         _log = log;
+        _mediaStore = mediaStore;
         _allowLoopbackForTesting = allowLoopbackForTesting;
         _configuredPort = defaultPort;
         _handshakeTimeout = handshakeTimeout ?? HandshakeTimeout;
@@ -389,7 +392,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
             handshakeCts.CancelAfter(_handshakeTimeout);
 
-            var acceptValue = await PerformHttpUpgradeAsync(stream, handshakeCts.Token).ConfigureAwait(false);
+            var acceptValue = await PerformHttpRequestOrUpgradeAsync(stream, handshakeCts.Token, serverCt).ConfigureAwait(false);
             if (acceptValue is null)
             {
                 return;
@@ -573,9 +576,12 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         }
     }
 
-    private static async Task<string?> PerformHttpUpgradeAsync(NetworkStream stream, CancellationToken ct)
+    private async Task<string?> PerformHttpRequestOrUpgradeAsync(
+        NetworkStream stream,
+        CancellationToken headerCt,
+        CancellationToken serverCt)
     {
-        var headerText = await ReadHttpHeaderAsync(stream, ct).ConfigureAwait(false);
+        var headerText = await ReadHttpHeaderAsync(stream, headerCt).ConfigureAwait(false);
         if (headerText is null)
         {
             return null;
@@ -584,27 +590,21 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
         var lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
         if (lines.Length == 0)
         {
-            await SendHttpErrorAsync(stream, "400 Bad Request", ct).ConfigureAwait(false);
+            await SendHttpErrorAsync(stream, "400 Bad Request", headerCt).ConfigureAwait(false);
             return null;
         }
 
         var requestParts = lines[0].Split(' ');
-        if (requestParts.Length != 3 ||
-            !string.Equals(requestParts[0], "GET", StringComparison.Ordinal) ||
-            !string.Equals(requestParts[2], "HTTP/1.1", StringComparison.Ordinal))
+        if (requestParts.Length != 3 || !string.Equals(requestParts[2], "HTTP/1.1", StringComparison.Ordinal))
         {
-            await SendHttpErrorAsync(stream, "400 Bad Request", ct).ConfigureAwait(false);
+            await SendHttpErrorAsync(stream, "400 Bad Request", headerCt).ConfigureAwait(false);
             return null;
         }
 
+        var method = requestParts[0];
         var rawTarget = requestParts[1];
         var queryIndex = rawTarget.IndexOf('?');
         var path = queryIndex >= 0 ? rawTarget[..queryIndex] : rawTarget;
-        if (!string.Equals(path, "/ws", StringComparison.Ordinal))
-        {
-            await SendHttpErrorAsync(stream, "404 Not Found", ct).ConfigureAwait(false);
-            return null;
-        }
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (var i = 1; i < lines.Length; i++)
@@ -612,13 +612,31 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             var colon = lines[i].IndexOf(':');
             if (colon <= 0)
             {
-                await SendHttpErrorAsync(stream, "400 Bad Request", ct).ConfigureAwait(false);
+                await SendHttpErrorAsync(stream, "400 Bad Request", headerCt).ConfigureAwait(false);
                 return null;
             }
 
             var name = lines[i][..colon].Trim();
             var value = lines[i][(colon + 1)..].Trim();
             headers[name] = value;
+        }
+
+        if (path.StartsWith("/media/", StringComparison.Ordinal))
+        {
+            await HandleMediaHttpRequestAsync(stream, method, path, headers, serverCt).ConfigureAwait(false);
+            return null;
+        }
+
+        if (!string.Equals(method, "GET", StringComparison.Ordinal))
+        {
+            await SendHttpErrorAsync(stream, "400 Bad Request", headerCt).ConfigureAwait(false);
+            return null;
+        }
+
+        if (!string.Equals(path, "/ws", StringComparison.Ordinal))
+        {
+            await SendHttpErrorAsync(stream, "404 Not Found", headerCt).ConfigureAwait(false);
+            return null;
         }
 
         if (!headers.TryGetValue("Upgrade", out var upgrade) ||
@@ -631,7 +649,7 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             string.IsNullOrWhiteSpace(wsKey) ||
             wsKey.Length > 64)
         {
-            await SendHttpErrorAsync(stream, "400 Bad Request", ct).ConfigureAwait(false);
+            await SendHttpErrorAsync(stream, "400 Bad Request", headerCt).ConfigureAwait(false);
             return null;
         }
 
@@ -647,9 +665,162 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
             "\r\n";
 
         var responseBytes = Encoding.ASCII.GetBytes(response);
-        await stream.WriteAsync(responseBytes, ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+        await stream.WriteAsync(responseBytes, headerCt).ConfigureAwait(false);
+        await stream.FlushAsync(headerCt).ConfigureAwait(false);
         return acceptValue;
+    }
+
+    private async Task HandleMediaHttpRequestAsync(
+        NetworkStream stream,
+        string method,
+        string rawPath,
+        Dictionary<string, string> headers,
+        CancellationToken serverCt)
+    {
+        using var transferCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+        transferCts.CancelAfter(TimeSpan.FromSeconds(60));
+        var ct = transferCts.Token;
+
+        if (!string.Equals(method, "PUT", StringComparison.Ordinal) &&
+            !string.Equals(method, "GET", StringComparison.Ordinal))
+        {
+            await SendHttpErrorAsync(stream, "405 Method Not Allowed", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var mediaId = rawPath["/media/".Length..];
+        if (!LocalMediaStore.ValidateMediaId(mediaId))
+        {
+            await SendHttpErrorAsync(stream, "400 Bad Request", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var exactPath = "/media/" + mediaId;
+        headers.TryGetValue("X-ClipBridge-Device", out var deviceId);
+        headers.TryGetValue("X-ClipBridge-Timestamp", out var timestampHeader);
+        headers.TryGetValue("X-ClipBridge-Auth", out var authHeader);
+
+        if (!_syncEngine.VerifyHttpRequestAuth(deviceId, method, exactPath, timestampHeader, authHeader))
+        {
+            await SendHttpErrorAsync(stream, "401 Unauthorized", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (_mediaStore is null)
+        {
+            await SendHttpErrorAsync(stream, "404 Not Found", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.Equals(method, "GET", StringComparison.Ordinal))
+        {
+            var filePath = _mediaStore.TryGetPath(mediaId);
+            var mimeType = _mediaStore.TryGetMimeType(mediaId);
+            if (filePath is null || mimeType is null || !File.Exists(filePath))
+            {
+                await SendHttpErrorAsync(stream, "404 Not Found", ct).ConfigureAwait(false);
+                return;
+            }
+
+            await using var fs = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: 64 * 1024,
+                options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            var responseHeader =
+                "HTTP/1.1 200 OK\r\n" +
+                $"Content-Type: {mimeType}\r\n" +
+                $"Content-Length: {fs.Length}\r\n" +
+                "Connection: close\r\n\r\n";
+            var headerBytes = Encoding.ASCII.GetBytes(responseHeader);
+            await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+            await fs.CopyToAsync(stream, 64 * 1024, ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        // PUT /media/{media_id}
+        if (!headers.TryGetValue("Content-Type", out var rawContentType) ||
+            !LocalMediaStore.TryNormalizeMimeType(rawContentType, out var normalizedMime, out _))
+        {
+            await SendHttpErrorAsync(stream, "415 Unsupported Media Type", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!headers.TryGetValue("Content-Length", out var contentLengthHeader) ||
+            string.IsNullOrWhiteSpace(contentLengthHeader))
+        {
+            await SendHttpErrorAsync(stream, "411 Length Required", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!long.TryParse(contentLengthHeader.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var contentLength) ||
+            contentLength <= 0)
+        {
+            await SendHttpErrorAsync(stream, "400 Bad Request", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (contentLength > LocalMediaStore.MaxBytes)
+        {
+            await SendHttpErrorAsync(stream, "413 Payload Too Large", ct).ConfigureAwait(false);
+            return;
+        }
+
+        string? expectedHash = null;
+        if (headers.TryGetValue("X-ClipBridge-Hash", out var hashHeader) && !string.IsNullOrWhiteSpace(hashHeader))
+        {
+            expectedHash = hashHeader.Trim().ToLowerInvariant();
+        }
+
+        if (headers.TryGetValue("Expect", out var expect) &&
+            string.Equals(expect, "100-continue", StringComparison.OrdinalIgnoreCase))
+        {
+            var cont = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+            await stream.WriteAsync(cont, ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        MediaSaveResult saved;
+        try
+        {
+            saved = await _mediaStore.SaveStreamAsync(mediaId, normalizedMime, stream, contentLength, expectedHash, ct)
+                .ConfigureAwait(false);
+        }
+        catch (MediaValidationException ex) when (ex.IsOversized)
+        {
+            await SendHttpErrorAsync(stream, "413 Payload Too Large", ct).ConfigureAwait(false);
+            return;
+        }
+        catch (MediaValidationException ex) when (ex.IsHashMismatch)
+        {
+            await SendHttpErrorAsync(stream, "400 Bad Request", ct).ConfigureAwait(false);
+            return;
+        }
+        catch (MediaValidationException)
+        {
+            await SendHttpErrorAsync(stream, "400 Bad Request", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var jsonBody = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            media_id = saved.MediaId,
+            byte_size = saved.ByteSize,
+            content_hash = saved.ContentHash
+        });
+
+        var okHeader =
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: application/json\r\n" +
+            $"Content-Length: {jsonBody.Length}\r\n" +
+            "Connection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(okHeader), ct).ConfigureAwait(false);
+        await stream.WriteAsync(jsonBody, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private static async Task<string?> ReadHttpHeaderAsync(NetworkStream stream, CancellationToken ct)

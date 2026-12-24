@@ -33,15 +33,16 @@ public sealed class WsServerIntegrationTests : IDisposable
         }
     }
 
-    private (ClipBridgeWsServer Server, SyncEngine Engine, HistoryStore Store) CreateServerHarness()
+    private (ClipBridgeWsServer Server, SyncEngine Engine, HistoryStore Store, LocalMediaStore MediaStore) CreateServerHarness()
     {
         var store = new HistoryStore(Path.Combine(_tempDir, $"ws-{Guid.NewGuid():N}.db"));
         store.Initialize();
+        var mediaStore = new LocalMediaStore(Path.Combine(_tempDir, $"media-{Guid.NewGuid():N}"));
         var suppressor = new EchoSuppressor(() => _nowMs, suppressWindowMs: 2000);
         var log = new DiagnosticLog(Path.Combine(_tempDir, $"ws-{Guid.NewGuid():N}.log"));
-        var engine = new SyncEngine(LaptopId, _secretBase64, store, suppressor, () => _nowMs, log);
-        var server = new ClipBridgeWsServer(engine, log, allowLoopbackForTesting: true);
-        return (server, engine, store);
+        var engine = new SyncEngine(LaptopId, _secretBase64, store, suppressor, () => _nowMs, log, mediaStore);
+        var server = new ClipBridgeWsServer(engine, log, allowLoopbackForTesting: true, defaultPort: 0, mediaStore: mediaStore);
+        return (server, engine, store, mediaStore);
     }
 
     private static async Task SendTextAsync(ClientWebSocket ws, string text, CancellationToken ct)
@@ -110,7 +111,7 @@ public sealed class WsServerIntegrationTests : IDisposable
     [Fact]
     public async Task StartAsync_RejectsAnyAndLanAddresses_EvenWhenLoopbackTestingAllowed()
     {
-        var (server, _, store) = CreateServerHarness();
+        var (server, _, store, _) = CreateServerHarness();
         using var storeScope = store;
         await using var serverScope = server;
 
@@ -121,7 +122,7 @@ public sealed class WsServerIntegrationTests : IDisposable
     [Fact]
     public async Task FullHandshake_AndLiveClipPushRoundTrip_WorkOverRealWebSocket()
     {
-        var (server, engine, store) = CreateServerHarness();
+        var (server, engine, store, _) = CreateServerHarness();
         using var storeScope = store;
         await using var serverScope = server;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -183,7 +184,7 @@ public sealed class WsServerIntegrationTests : IDisposable
     [Fact]
     public async Task BadHmac_ClosesWith4001_WithoutDisturbingActivePeer()
     {
-        var (server, _, store) = CreateServerHarness();
+        var (server, _, store, _) = CreateServerHarness();
         using var storeScope = store;
         await using var serverScope = server;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -224,7 +225,7 @@ public sealed class WsServerIntegrationTests : IDisposable
     [Fact]
     public async Task WrongVersion_ClosesWith4002_AndMalformedJson_ClosesWith4004()
     {
-        var (server, _, store) = CreateServerHarness();
+        var (server, _, store, _) = CreateServerHarness();
         using var storeScope = store;
         await using var serverScope = server;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -252,7 +253,7 @@ public sealed class WsServerIntegrationTests : IDisposable
     [Fact]
     public async Task OversizedFrame_AndOversizedClipText_CloseWith4003()
     {
-        var (server, _, store) = CreateServerHarness();
+        var (server, _, store, _) = CreateServerHarness();
         using var storeScope = store;
         await using var serverScope = server;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -296,7 +297,7 @@ public sealed class WsServerIntegrationTests : IDisposable
     [Fact]
     public async Task SecondAuthenticatedConnection_SupersedesFirstWith4005()
     {
-        var (server, _, store) = CreateServerHarness();
+        var (server, _, store, _) = CreateServerHarness();
         using var storeScope = store;
         await using var serverScope = server;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -320,7 +321,7 @@ public sealed class WsServerIntegrationTests : IDisposable
     [Fact]
     public async Task NonWsPath_Returns404()
     {
-        var (server, _, store) = CreateServerHarness();
+        var (server, _, store, _) = CreateServerHarness();
         using var storeScope = store;
         await using var serverScope = server;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -364,7 +365,7 @@ public sealed class WsServerIntegrationTests : IDisposable
     [Fact]
     public async Task ConcurrentSendDuringSupersedeAndDispose_ThrowsNoUncaughtException_AndCleansUp()
     {
-        var (server, _, store) = CreateServerHarness();
+        var (server, _, store, _) = CreateServerHarness();
         using var storeScope = store;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
@@ -405,7 +406,7 @@ public sealed class WsServerIntegrationTests : IDisposable
     [Fact]
     public async Task ClosingSession_DoesNotLosePinItemOnReconnect()
     {
-        var (server, engine, store) = CreateServerHarness();
+        var (server, engine, store, _) = CreateServerHarness();
         using var storeScope = store;
         await using var serverScope = server;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -480,5 +481,148 @@ public sealed class WsServerIntegrationTests : IDisposable
             Assert.Equal(item.Id, doc.RootElement.GetProperty("id").GetString());
             Assert.True(doc.RootElement.GetProperty("is_pinned").GetBoolean());
         }
+    }
+
+    [Fact]
+    public async Task MediaLane_PutAndGetRoundTrip_ValidatesHmacTraversalAndSizeCap()
+    {
+        var (server, engine, store, mediaStore) = CreateServerHarness();
+        using var storeScope = store;
+        await using var serverScope = server;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        await server.StartAsync(IPAddress.Loopback, 0, cts.Token);
+        var port = server.BoundPort!.Value;
+
+        using var http = new HttpClient();
+        var mediaId = Guid.NewGuid().ToString();
+        var path = $"/media/{mediaId}";
+        var bytes = Encoding.UTF8.GetBytes("png-binary-test-payload-0123456789");
+        var hash = LocalMediaStore.ComputeHashHex(bytes);
+
+        void AttachAuth(HttpRequestMessage req, string method, string reqPath, long timestampMs, string? overrideProof = null)
+        {
+            var proof = overrideProof ?? PairingAuth.ComputeHttpHmacHex(_secretBase64, PhoneId, method, reqPath, timestampMs);
+            req.Headers.Add("X-ClipBridge-Device", PhoneId);
+            req.Headers.Add("X-ClipBridge-Timestamp", timestampMs.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            req.Headers.Add("X-ClipBridge-Auth", proof);
+        }
+
+        // 1. Valid PUT /media/{id}
+        using (var putReq = new HttpRequestMessage(HttpMethod.Put, $"http://127.0.0.1:{port}{path}"))
+        {
+            AttachAuth(putReq, "PUT", path, _nowMs);
+            putReq.Content = new ByteArrayContent(bytes);
+            putReq.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+            putReq.Headers.Add("X-ClipBridge-Hash", hash);
+
+            using var putResp = await http.SendAsync(putReq, cts.Token);
+            Assert.Equal(HttpStatusCode.OK, putResp.StatusCode);
+            var body = await putResp.Content.ReadAsStringAsync(cts.Token);
+            using var doc = JsonDocument.Parse(body);
+            Assert.Equal(mediaId, doc.RootElement.GetProperty("media_id").GetString());
+            Assert.Equal(bytes.LongLength, doc.RootElement.GetProperty("byte_size").GetInt64());
+            Assert.Equal(hash, doc.RootElement.GetProperty("content_hash").GetString());
+        }
+
+        // 2. Valid GET /media/{id}
+        using (var getReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}{path}"))
+        {
+            AttachAuth(getReq, "GET", path, _nowMs);
+            using var getResp = await http.SendAsync(getReq, cts.Token);
+            Assert.Equal(HttpStatusCode.OK, getResp.StatusCode);
+            Assert.Equal("image/png", getResp.Content.Headers.ContentType?.MediaType);
+            Assert.Equal(bytes, await getResp.Content.ReadAsByteArrayAsync(cts.Token));
+        }
+
+        // 3. Bad HMAC -> 401
+        using (var badHmacReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}{path}"))
+        {
+            AttachAuth(badHmacReq, "GET", path, _nowMs, overrideProof: new string('0', 64));
+            using var resp = await http.SendAsync(badHmacReq, cts.Token);
+            Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
+        }
+
+        // 4. Expired timestamp -> 401
+        using (var expiredReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}{path}"))
+        {
+            AttachAuth(expiredReq, "GET", path, _nowMs - 400_000);
+            using var resp = await http.SendAsync(expiredReq, cts.Token);
+            Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
+        }
+
+        // 5. Raw path traversal -> 400 (use raw TcpClient so HttpClient doesn't normalize "..")
+        using (var tcp = new System.Net.Sockets.TcpClient())
+        {
+            await tcp.ConnectAsync(IPAddress.Loopback, port, cts.Token);
+            await using var stream = tcp.GetStream();
+            var rawReq = Encoding.ASCII.GetBytes("GET /media/../secret.dat HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(rawReq, cts.Token);
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            var statusLine = await reader.ReadLineAsync(cts.Token);
+            Assert.NotNull(statusLine);
+            Assert.Contains("400", statusLine);
+        }
+
+        // 6. Oversized PUT (> 15 MB Content-Length) -> 413
+        using (var tcp = new System.Net.Sockets.TcpClient())
+        {
+            var bigId = Guid.NewGuid().ToString();
+            var bigPath = $"/media/{bigId}";
+            var proof = PairingAuth.ComputeHttpHmacHex(_secretBase64, PhoneId, "PUT", bigPath, _nowMs);
+            await tcp.ConnectAsync(IPAddress.Loopback, port, cts.Token);
+            await using var stream = tcp.GetStream();
+            var header =
+                $"PUT {bigPath} HTTP/1.1\r\n" +
+                "Host: 127.0.0.1\r\n" +
+                "Content-Type: image/png\r\n" +
+                $"Content-Length: {LocalMediaStore.MaxBytes + 1}\r\n" +
+                $"X-ClipBridge-Device: {PhoneId}\r\n" +
+                $"X-ClipBridge-Timestamp: {_nowMs}\r\n" +
+                $"X-ClipBridge-Auth: {proof}\r\n" +
+                "Connection: close\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(header), cts.Token);
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            var statusLine = await reader.ReadLineAsync(cts.Token);
+            Assert.NotNull(statusLine);
+            Assert.Contains("413", statusLine);
+        }
+
+        // 7. Image clip_push WS round-trip + replay idempotency
+        var appliedImages = new List<ClipItem>();
+        engine.RemoteImageApplyRequested += (item, _) => appliedImages.Add(item);
+
+        using var ws = new ClientWebSocket();
+        _ = await AuthenticateClientAsync(ws, port, cts.Token);
+
+        var imgPush = JsonSerializer.Serialize(new
+        {
+            v = 1,
+            type = "clip_push",
+            id = "ws-img-1",
+            seq = 1,
+            origin_device_id = PhoneId,
+            content_type = "image",
+            persist_in_history = true,
+            text = string.Empty,
+            media_id = mediaId,
+            mime_type = "image/png",
+            byte_size = bytes.LongLength,
+            width = 320,
+            height = 240,
+            content_hash = hash,
+            created_at_ms = _nowMs
+        });
+
+        await SendTextAsync(ws, imgPush, cts.Token);
+        var ack1 = await ReceiveTextAsync(ws, cts.Token);
+        await SendTextAsync(ws, imgPush, cts.Token);
+        var ack2 = await ReceiveTextAsync(ws, cts.Token);
+
+        Assert.Contains("\"ack\"", ack1);
+        Assert.Contains("\"ack\"", ack2);
+        Assert.Single(appliedImages);
+        Assert.Equal(mediaId, appliedImages[0].MediaId);
+        Assert.NotNull(mediaStore.TryGetPath(mediaId));
     }
 }
