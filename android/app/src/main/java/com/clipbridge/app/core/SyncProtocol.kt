@@ -8,8 +8,11 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 
 /**
  * Protocol constants shared between Windows host and Android client (schema-v1.md).
@@ -46,7 +49,12 @@ data class WireHistoryItem(
     @SerialName("text") val text: String,
     @SerialName("content_hash") val contentHash: String,
     @SerialName("created_at_ms") val createdAtMs: Long,
-    @SerialName("is_pinned") val isPinned: Boolean
+    @SerialName("is_pinned") val isPinned: Boolean,
+    @SerialName("media_id") val mediaId: String? = null,
+    @SerialName("mime_type") val mimeType: String? = null,
+    @SerialName("byte_size") val byteSize: Long = 0L,
+    @SerialName("width") val width: Int = 0,
+    @SerialName("height") val height: Int = 0
 )
 
 /**
@@ -83,7 +91,12 @@ sealed class SyncMessage {
         val persistInHistory: Boolean,
         val text: String,
         val contentHash: String,
-        val createdAtMs: Long
+        val createdAtMs: Long,
+        val mediaId: String? = null,
+        val mimeType: String? = null,
+        val byteSize: Long = 0L,
+        val width: Int = 0,
+        val height: Int = 0
     ) : SyncMessage()
 
     data class Ack(
@@ -171,7 +184,12 @@ object SyncProtocol {
         @SerialName("persist_in_history") val persistInHistory: Boolean,
         @SerialName("text") val text: String,
         @SerialName("content_hash") val contentHash: String,
-        @SerialName("created_at_ms") val createdAtMs: Long
+        @SerialName("created_at_ms") val createdAtMs: Long,
+        @SerialName("media_id") val mediaId: String? = null,
+        @SerialName("mime_type") val mimeType: String? = null,
+        @SerialName("byte_size") val byteSize: Long = 0L,
+        @SerialName("width") val width: Int = 0,
+        @SerialName("height") val height: Int = 0
     )
 
     @Serializable
@@ -243,18 +261,41 @@ object SyncProtocol {
                 lastClearedBeforeMs = message.lastClearedBeforeMs
             )
         )
-        is SyncMessage.ClipPush -> encodeJson.encodeToString(
-            ClipPushWire(
-                id = message.id,
-                seq = message.seq,
-                originDeviceId = message.originDeviceId,
-                contentType = message.contentType,
-                persistInHistory = message.persistInHistory,
-                text = message.text,
-                contentHash = message.contentHash,
-                createdAtMs = message.createdAtMs
-            )
-        )
+        is SyncMessage.ClipPush -> {
+            if (message.mediaId != null || message.contentType == ContentType.IMAGE.wireName) {
+                encodeJson.encodeToString(
+                    ClipPushWire(
+                        id = message.id,
+                        seq = message.seq,
+                        originDeviceId = message.originDeviceId,
+                        contentType = message.contentType,
+                        persistInHistory = message.persistInHistory,
+                        text = message.text,
+                        contentHash = message.contentHash,
+                        createdAtMs = message.createdAtMs,
+                        mediaId = message.mediaId,
+                        mimeType = message.mimeType,
+                        byteSize = message.byteSize,
+                        width = message.width,
+                        height = message.height
+                    )
+                )
+            } else {
+                val obj = buildJsonObject {
+                    put("v", ProtocolConstants.PROTOCOL_VERSION)
+                    put("type", "clip_push")
+                    put("id", message.id)
+                    if (message.seq != null) put("seq", message.seq) else put("seq", kotlinx.serialization.json.JsonNull)
+                    put("origin_device_id", message.originDeviceId)
+                    put("content_type", message.contentType)
+                    put("persist_in_history", message.persistInHistory)
+                    put("text", message.text)
+                    put("content_hash", message.contentHash)
+                    put("created_at_ms", message.createdAtMs)
+                }
+                encodeJson.encodeToString(JsonObject.serializer(), obj)
+            }
+        }
         is SyncMessage.Ack -> encodeJson.encodeToString(
             AckWire(
                 id = message.id,
@@ -262,9 +303,39 @@ object SyncProtocol {
                 seq = message.seq
             )
         )
-        is SyncMessage.HistoryBatch -> encodeJson.encodeToString(
-            HistoryBatchWire(items = message.items)
-        )
+        is SyncMessage.HistoryBatch -> {
+            val obj = buildJsonObject {
+                put("v", ProtocolConstants.PROTOCOL_VERSION)
+                put("type", "history_batch")
+                put(
+                    "items",
+                    buildJsonArray {
+                        for (item in message.items) {
+                            add(
+                                buildJsonObject {
+                                    put("id", item.id)
+                                    put("origin_device_id", item.originDeviceId)
+                                    put("seq", item.seq)
+                                    put("content_type", item.contentType)
+                                    put("text", item.text)
+                                    put("content_hash", item.contentHash)
+                                    put("created_at_ms", item.createdAtMs)
+                                    put("is_pinned", item.isPinned)
+                                    if (item.mediaId != null || item.contentType == ContentType.IMAGE.wireName) {
+                                        if (item.mediaId != null) put("media_id", item.mediaId)
+                                        if (item.mimeType != null) put("mime_type", item.mimeType)
+                                        put("byte_size", item.byteSize)
+                                        put("width", item.width)
+                                        put("height", item.height)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                )
+            }
+            encodeJson.encodeToString(JsonObject.serializer(), obj)
+        }
         is SyncMessage.ItemPin -> encodeJson.encodeToString(
             ItemPinWire(
                 id = message.id,
@@ -350,6 +421,9 @@ object SyncProtocol {
                     requireNonBlank(wire.id, "id")
                     requireNonBlank(wire.originDeviceId, "origin_device_id")
                     requireNonBlank(wire.contentType, "content_type")
+                    if (wire.contentType == ContentType.IMAGE.wireName) {
+                        requireNonBlank(wire.mediaId ?: "", "media_id")
+                    }
                     SyncMessage.ClipPush(
                         id = wire.id,
                         seq = wire.seq,
@@ -358,7 +432,12 @@ object SyncProtocol {
                         persistInHistory = wire.persistInHistory,
                         text = wire.text,
                         contentHash = wire.contentHash,
-                        createdAtMs = wire.createdAtMs
+                        createdAtMs = wire.createdAtMs,
+                        mediaId = wire.mediaId,
+                        mimeType = wire.mimeType,
+                        byteSize = wire.byteSize,
+                        width = wire.width,
+                        height = wire.height
                     )
                 }
                 "ack" -> {

@@ -181,7 +181,14 @@ class TextClassifierTest {
             updatedAtMs = 1000L
         )
         assertEquals("id-1", item.id)
-        assertEquals(listOf(HistoryFilter.ALL, HistoryFilter.LINKS, HistoryFilter.PINNED), HistoryFilter.entries)
+        assertEquals(
+            listOf(HistoryFilter.ALL, HistoryFilter.LINKS, HistoryFilter.IMAGES, HistoryFilter.PINNED),
+            HistoryFilter.entries
+        )
+        assertEquals(
+            listOf(ContentType.TEXT, ContentType.URL, ContentType.OTP, ContentType.IMAGE),
+            ContentType.entries
+        )
         assertEquals(
             listOf(
                 ConnectionStatus.Connected,

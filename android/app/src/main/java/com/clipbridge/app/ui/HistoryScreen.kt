@@ -1,5 +1,9 @@
 package com.clipbridge.app.ui
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -25,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Laptop
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInBrowser
@@ -51,11 +56,13 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +72,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,7 +82,42 @@ import com.clipbridge.app.core.ClipItem
 import com.clipbridge.app.core.ConnectionStatus
 import com.clipbridge.app.core.ContentType
 import com.clipbridge.app.core.HistoryFilter
+import com.clipbridge.app.service.ImageUtils
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+private object ThumbnailCache {
+    private val cache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+
+    fun put(key: String, bitmap: Bitmap) {
+        cache.put(key, bitmap)
+    }
+}
+
+private fun decodeSampledBitmap(file: File, maxDimensionPx: Int = 360): Bitmap? {
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > maxDimensionPx * 2 ||
+            bounds.outHeight / sampleSize > maxDimensionPx * 2
+        ) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        BitmapFactory.decodeFile(file.absolutePath, opts)
+    } catch (_: Exception) {
+        null
+    }
+}
 
 /**
  * Primary ClipBridge history screen with compact connection/Shizuku status bar,
@@ -96,7 +140,9 @@ fun HistoryScreen(
     onOpenOnboarding: () -> Unit,
     onOpenQrScanner: () -> Unit,
     onReconnectNow: () -> Unit,
-    onLoadDiagnostics: () -> Unit
+    onLoadDiagnostics: () -> Unit,
+    onToggleAutoSendScreenshots: (Boolean) -> Unit = {},
+    resolveMediaFile: (String?) -> File? = { null }
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -147,6 +193,24 @@ fun HistoryScreen(
                             expanded = showOverflowMenu,
                             onDismissRequest = { showOverflowMenu = false }
                         ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Text("Auto-send screenshots")
+                                        Switch(
+                                            checked = uiState.autoSendScreenshots,
+                                            onCheckedChange = null
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onToggleAutoSendScreenshots(!uiState.autoSendScreenshots)
+                                }
+                            )
                             DropdownMenuItem(
                                 text = { Text("Setup / Onboarding") },
                                 onClick = {
@@ -298,6 +362,11 @@ fun HistoryScreen(
                         label = { Text("Links") }
                     )
                     FilterChip(
+                        selected = uiState.filter == HistoryFilter.IMAGES,
+                        onClick = { onFilterSelected(HistoryFilter.IMAGES) },
+                        label = { Text("Images") }
+                    )
+                    FilterChip(
                         selected = uiState.filter == HistoryFilter.PINNED,
                         onClick = { onFilterSelected(HistoryFilter.PINNED) },
                         label = { Text("Pinned") }
@@ -331,8 +400,9 @@ fun HistoryScreen(
                     val emptyText = when {
                         uiState.searchQuery.isNotBlank() -> "No matches for \"${uiState.searchQuery}\"."
                         uiState.filter == HistoryFilter.LINKS -> "No saved links yet."
+                        uiState.filter == HistoryFilter.IMAGES -> "No synced images or screenshots yet."
                         uiState.filter == HistoryFilter.PINNED -> "No pinned items yet."
-                        else -> "Copied text from your phone or laptop will appear here."
+                        else -> "Copied text or screenshots from your phone or laptop will appear here."
                     }
                     Text(
                         text = emptyText,
@@ -390,6 +460,7 @@ fun HistoryScreen(
                             HistoryItemCard(
                                 item = item,
                                 isFromPhone = item.originDeviceId == uiState.phoneDeviceId,
+                                mediaFile = if (item.contentType == ContentType.IMAGE) resolveMediaFile(item.mediaId) else null,
                                 onClick = {
                                     val message = onItemClick(item)
                                     scope.launch {
@@ -479,6 +550,7 @@ fun HistoryScreen(
 private fun HistoryItemCard(
     item: ClipItem,
     isFromPhone: Boolean,
+    mediaFile: File?,
     onClick: () -> Unit,
     onOpenUrl: () -> Unit,
     onTogglePin: () -> Unit,
@@ -546,14 +618,18 @@ private fun HistoryItemCard(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            Text(
-                text = item.text,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(end = 8.dp)
-            )
+            if (item.contentType == ContentType.IMAGE) {
+                ImageHistoryPreview(item = item, mediaFile = mediaFile)
+            } else {
+                Text(
+                    text = item.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(end = 8.dp)
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -594,6 +670,88 @@ private fun HistoryItemCard(
                         modifier = Modifier.size(20.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImageHistoryPreview(
+    item: ClipItem,
+    mediaFile: File?
+) {
+    val cacheKey = item.mediaId ?: item.id
+    var bitmap by remember(cacheKey, mediaFile?.absolutePath, mediaFile?.lastModified()) {
+        mutableStateOf(ThumbnailCache.get(cacheKey))
+    }
+
+    LaunchedEffect(cacheKey, mediaFile?.absolutePath, mediaFile?.lastModified()) {
+        if (bitmap == null && mediaFile != null && mediaFile.exists()) {
+            val decoded = withContext(Dispatchers.IO) {
+                decodeSampledBitmap(mediaFile)
+            }
+            if (decoded != null) {
+                ThumbnailCache.put(cacheKey, decoded)
+                bitmap = decoded
+            }
+        }
+    }
+
+    val dims = if (item.width > 0 && item.height > 0) "${item.width}×${item.height}" else null
+    val size = ImageUtils.formatByteSize(item.byteSize).ifBlank { null }
+    val badgeText = listOfNotNull(dims, size).joinToString(" · ").ifBlank {
+        item.mimeType?.substringAfter('/')?.uppercase() ?: "IMAGE"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(72.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            contentAlignment = Alignment.Center
+        ) {
+            val loaded = bitmap
+            if (loaded != null) {
+                Image(
+                    bitmap = loaded.asImageBitmap(),
+                    contentDescription = "Synced image thumbnail",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.Image,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "Image",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
             }
         }
     }

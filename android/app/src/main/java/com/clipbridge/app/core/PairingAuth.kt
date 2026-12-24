@@ -105,6 +105,75 @@ object PairingAuth {
     }
 
     /**
+     * Computes the lowercase hex HMAC-SHA256 for an HTTP `/media/{media_id}` request over
+     * "$deviceId:$method:$path:$timestampMs" with uppercase HTTP method.
+     */
+    fun computeHttpHmacHex(
+        secretBase64: String,
+        deviceId: String,
+        method: String,
+        path: String,
+        timestampMs: Long
+    ): String {
+        require(secretBase64.isNotBlank()) { "secretBase64 must not be blank." }
+        require(deviceId.isNotEmpty()) { "deviceId must not be empty." }
+        require(method.isNotBlank()) { "method must not be blank." }
+        require(path.isNotEmpty()) { "path must not be empty." }
+
+        val key = base64Decoder.decode(secretBase64)
+        require(key.isNotEmpty()) { "Decoded secret key must not be empty." }
+        return computeHmacHexOverMessage(key, "$deviceId:${method.uppercase()}:$path:$timestampMs")
+    }
+
+    /**
+     * Verifies an incoming HTTP `/media/{media_id}` HMAC proof in constant time within the allowed clock skew window.
+     */
+    fun verifyHttpHmacConstantTime(
+        secretBase64: String,
+        deviceId: String,
+        method: String,
+        path: String,
+        timestampMs: Long,
+        proofHex: String,
+        nowMs: Long,
+        maxSkewMs: Long = ProtocolConstants.MAX_SKEW_MS
+    ): Boolean {
+        if (maxSkewMs < 0L ||
+            secretBase64.isBlank() ||
+            deviceId.isEmpty() ||
+            method.isBlank() ||
+            path.isEmpty() ||
+            proofHex.isEmpty()
+        ) {
+            return false
+        }
+
+        val skew = if (nowMs >= timestampMs) {
+            nowMs.toULong() - timestampMs.toULong()
+        } else {
+            timestampMs.toULong() - nowMs.toULong()
+        }
+        if (skew > maxSkewMs.toULong()) {
+            return false
+        }
+
+        val key = try {
+            base64Decoder.decode(secretBase64)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        if (key.isEmpty()) {
+            return false
+        }
+
+        val expectedHex = computeHmacHexOverMessage(key, "$deviceId:${method.uppercase()}:$path:$timestampMs")
+        return MessageDigest.isEqual(
+            expectedHex.toByteArray(Charsets.UTF_8),
+            proofHex.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    /**
      * Serializes a pairing payload using the v1 snake_case wire schema.
      */
     fun serializePairingPayload(payload: PairingPayload): String =
@@ -150,8 +219,9 @@ object PairingAuth {
         deviceId: String,
         timestampMs: Long,
         nonceBase64: String
-    ): String {
-        val message = "$deviceId:$timestampMs:$nonceBase64"
+    ): String = computeHmacHexOverMessage(key, "$deviceId:$timestampMs:$nonceBase64")
+
+    private fun computeHmacHexOverMessage(key: ByteArray, message: String): String {
         val mac = Mac.getInstance(HMAC_ALGORITHM)
         mac.init(SecretKeySpec(key, HMAC_ALGORITHM))
         val digest = mac.doFinal(message.toByteArray(Charsets.UTF_8))

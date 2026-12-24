@@ -15,6 +15,7 @@ import com.clipbridge.app.clipboard.ClipboardWriter
 import com.clipbridge.app.clipboard.ClipBridgeIntentActions
 import com.clipbridge.app.clipboard.ShizukuClipboardEngine
 import com.clipbridge.app.core.ConnectionStatus
+import com.clipbridge.app.core.ContentType
 import com.clipbridge.app.core.DiagnosticLog
 import com.clipbridge.app.core.EchoSuppressor
 import com.clipbridge.app.core.PairingPayload
@@ -22,6 +23,7 @@ import com.clipbridge.app.core.ProtocolConstants
 import com.clipbridge.app.core.ProtocolViolationException
 import com.clipbridge.app.data.HistoryDatabase
 import com.clipbridge.app.data.HistoryRepository
+import com.clipbridge.app.data.LocalMediaStore
 import com.clipbridge.app.data.SecurePrefs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -59,7 +61,8 @@ data class ServiceUiState(
     val shizukuStatus: String = ShizukuClipboardEngine.STATUS_SHIZUKU_STOPPED,
     val isPaused: Boolean = false,
     val isPaired: Boolean = false,
-    val tailscaleUp: Boolean = false
+    val tailscaleUp: Boolean = false,
+    val autoSendScreenshots: Boolean = true
 )
 
 /**
@@ -100,12 +103,15 @@ class ClipBridgeService : Service() {
     private lateinit var log: DiagnosticLog
     private lateinit var securePrefs: SecurePrefs
     private lateinit var historyDatabase: HistoryDatabase
+    private lateinit var mediaStore: LocalMediaStore
     private lateinit var historyRepository: HistoryRepository
     private lateinit var echoSuppressor: EchoSuppressor
     private lateinit var notificationHelper: NotificationHelper
     private lateinit var clipboardWriter: ClipboardWriter
     private lateinit var shizukuEngine: ShizukuClipboardEngine
     private lateinit var okHttpClient: OkHttpClient
+    private lateinit var mediaHttpClient: MediaHttpClient
+    private lateinit var screenshotWatcher: ScreenshotWatcher
 
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
@@ -181,7 +187,8 @@ class ClipBridgeService : Service() {
         log = DiagnosticLog(File(filesDir, "clipbridge.log"))
         securePrefs = SecurePrefs(this)
         historyDatabase = HistoryDatabase.getInstance(this)
-        historyRepository = HistoryRepository(historyDatabase)
+        mediaStore = LocalMediaStore(File(filesDir, "media"))
+        historyRepository = HistoryRepository(historyDatabase, mediaStore)
         echoSuppressor = EchoSuppressor(clockMs = System::currentTimeMillis)
         notificationHelper = NotificationHelper(this)
         notificationHelper.createChannels()
@@ -214,8 +221,42 @@ class ClipBridgeService : Service() {
             .retryOnConnectionFailure(false)
             .build()
 
+        mediaHttpClient = MediaHttpClient(
+            baseClient = okHttpClient,
+            clockMs = System::currentTimeMillis,
+            log = log
+        )
+
+        screenshotWatcher = ScreenshotWatcher(
+            context = this,
+            scope = serviceScope,
+            log = log,
+            onScreenshotCaptured = { prepared ->
+                val activeCoordinator = synchronized(coordinatorGate) { coordinator }
+                if (activeCoordinator == null || activeCoordinator.isPaused || !securePrefs.autoSendScreenshots) {
+                    return@ScreenshotWatcher
+                }
+                val mediaId = java.util.UUID.randomUUID().toString()
+                try {
+                    mediaStore.save(mediaId, prepared.mimeType, prepared.bytes, prepared.sha256Hex)
+                    activeCoordinator.handleLocalImage(
+                        mediaId = mediaId,
+                        mimeType = prepared.mimeType,
+                        byteSize = prepared.bytes.size.toLong(),
+                        width = prepared.width,
+                        height = prepared.height,
+                        sha256Hex = prepared.sha256Hex,
+                        forcePushFromHistory = false
+                    )
+                } catch (ex: Exception) {
+                    log.warn("Failed saving captured screenshot: ${ex.message ?: ex.javaClass.simpleName}")
+                }
+            }
+        )
+
         val initialTailscale = TailscaleDetector.hasTailscaleInterface()
         val initialPaused = securePrefs.isPaused
+        val initialAutoScreenshots = securePrefs.autoSendScreenshots
         val initialPayload = securePrefs.getPairingPayload()
         pairingPayload = initialPayload
         val initialStatus = when {
@@ -235,7 +276,8 @@ class ClipBridgeService : Service() {
                 statusDetail = initialDetail,
                 isPaused = initialPaused,
                 isPaired = initialPayload != null,
-                tailscaleUp = initialTailscale
+                tailscaleUp = initialTailscale,
+                autoSendScreenshots = initialAutoScreenshots
             )
         }
 
@@ -244,6 +286,7 @@ class ClipBridgeService : Service() {
 
         rebuildCoordinator(initialPayload, initialPaused)
         registerNetworkCallback()
+        updateScreenshotWatcherState()
 
         shizukuEngine.start(
             onTextCaptured = { text ->
@@ -284,6 +327,7 @@ class ClipBridgeService : Service() {
         when (intent?.action) {
             null, ACTION_START -> {
                 if (::shizukuEngine.isInitialized) shizukuEngine.recheckAndBind()
+                if (::screenshotWatcher.isInitialized) updateScreenshotWatcherState()
                 triggerReconnect()
             }
 
@@ -328,18 +372,97 @@ class ClipBridgeService : Service() {
                 }
             }
 
+            ACTION_SEND_IMAGE -> {
+                val mediaId = intent.getStringExtra(ClipBridgeIntentActions.EXTRA_MEDIA_ID)
+                val mimeType = intent.getStringExtra(ClipBridgeIntentActions.EXTRA_MIME_TYPE) ?: "image/png"
+                val hash = intent.getStringExtra(ClipBridgeIntentActions.EXTRA_MEDIA_HASH).orEmpty()
+                val width = intent.getIntExtra(ClipBridgeIntentActions.EXTRA_IMAGE_WIDTH, 0)
+                val height = intent.getIntExtra(ClipBridgeIntentActions.EXTRA_IMAGE_HEIGHT, 0)
+                if (!mediaId.isNullOrBlank()) {
+                    serviceScope.launch {
+                        val file = mediaStore.getFile(mediaId) ?: return@launch
+                        val resolvedHash = hash.ifBlank {
+                            mediaStore.readBytes(mediaId)?.let { LocalMediaStore.sha256Hex(it) }.orEmpty()
+                        }
+                        if (resolvedHash.isBlank()) return@launch
+                        coordinator?.handleLocalImage(
+                            mediaId = mediaId,
+                            mimeType = mimeType,
+                            byteSize = file.length(),
+                            width = width,
+                            height = height,
+                            sha256Hex = resolvedHash,
+                            forcePushFromHistory = true
+                        )
+                    }
+                }
+            }
+
+            ACTION_SET_AUTO_SCREENSHOTS -> {
+                val enabled = intent.getBooleanExtra(EXTRA_AUTO_SCREENSHOTS_ENABLED, true)
+                securePrefs.autoSendScreenshots = enabled
+                updateUiStateAndNotify { it.copy(autoSendScreenshots = enabled) }
+                if (::screenshotWatcher.isInitialized) {
+                    updateScreenshotWatcherState()
+                }
+            }
+
             ACTION_PUSH_HISTORY_ITEM -> {
                 val itemId = intent.getStringExtra(EXTRA_ITEM_ID)
                 val fallbackText = intent.getStringExtra(EXTRA_TEXT)
                 if (!itemId.isNullOrBlank() || !fallbackText.isNullOrEmpty()) {
                     serviceScope.launch {
-                        val text = if (!itemId.isNullOrBlank()) {
-                            historyDatabase.historyDao().getById(itemId)
-                                ?.takeIf { !it.isDeleted }
-                                ?.text
+                        val entity = if (!itemId.isNullOrBlank()) {
+                            historyDatabase.historyDao().getById(itemId)?.takeIf { !it.isDeleted }
                         } else {
-                            fallbackText
+                            null
                         }
+                        if (entity != null && entity.contentType == ContentType.IMAGE.wireName) {
+                            val mediaId = entity.mediaId ?: return@launch
+                            var file = mediaStore.getFile(mediaId)
+                            if (file == null) {
+                                val payload = pairingPayload
+                                if (payload != null) {
+                                    val downloaded = mediaHttpClient.downloadMedia(
+                                        payload = payload,
+                                        phoneDeviceId = securePrefs.getOrCreatePhoneDeviceId(),
+                                        mediaId = mediaId
+                                    )
+                                    if (downloaded != null) {
+                                        file = try {
+                                            mediaStore.save(
+                                                mediaId = mediaId,
+                                                mimeType = downloaded.mimeType,
+                                                bytes = downloaded.bytes,
+                                                expectedHash = entity.contentHash.ifBlank { null }
+                                            ).first
+                                        } catch (ex: Exception) {
+                                            log.warn("Failed saving downloaded history image '$mediaId': ${ex.message}")
+                                            null
+                                        }
+                                    }
+                                }
+                            }
+                            if (file != null) {
+                                clipboardWriter.writeLiveImage(
+                                    file = file,
+                                    mimeType = entity.mimeType ?: "image/png",
+                                    hash = entity.contentHash
+                                )
+                                coordinator?.handleLocalImage(
+                                    mediaId = mediaId,
+                                    mimeType = entity.mimeType ?: "image/png",
+                                    byteSize = file.length(),
+                                    width = entity.width,
+                                    height = entity.height,
+                                    sha256Hex = entity.contentHash,
+                                    forcePushFromHistory = true
+                                )
+                            }
+                            return@launch
+                        }
+
+                        val text = entity?.text ?: fallbackText
                         if (!text.isNullOrEmpty()) {
                             val classified = com.clipbridge.app.core.TextClassifier.classify(text)
                             if (classified.kind == com.clipbridge.app.core.ClassifyResultKind.ACCEPT) {
@@ -441,6 +564,10 @@ class ClipBridgeService : Service() {
         } catch (_: Exception) {
         }
         try {
+            if (::screenshotWatcher.isInitialized) screenshotWatcher.stop()
+        } catch (_: Exception) {
+        }
+        try {
             clipboardWriter.unregister()
         } catch (_: Exception) {
         }
@@ -483,6 +610,89 @@ class ClipBridgeService : Service() {
                 onRemoteClipboardApply = { normalizedText, hash ->
                     if (isCurrentCoordinator(created)) {
                         clipboardWriter.writeLiveText(normalizedText, hash)
+                    }
+                },
+                onRemoteImageReceived = { item, shouldWriteClipboard, onReadyToAck ->
+                    serviceScope.launch {
+                        val mediaId = item.mediaId ?: return@launch
+                        val activePayload = pairingPayload ?: return@launch
+                        var file = mediaStore.getFile(mediaId)
+                        if (file == null) {
+                            val downloaded = mediaHttpClient.downloadMedia(
+                                payload = activePayload,
+                                phoneDeviceId = phoneDeviceId,
+                                mediaId = mediaId
+                            ) ?: return@launch
+                            file = try {
+                                mediaStore.save(
+                                    mediaId = mediaId,
+                                    mimeType = downloaded.mimeType,
+                                    bytes = downloaded.bytes,
+                                    expectedHash = item.contentHash.ifBlank { null }
+                                ).first
+                            } catch (ex: Exception) {
+                                log.warn("Rejected downloaded image '$mediaId': ${ex.message ?: ex.javaClass.simpleName}")
+                                return@launch
+                            }
+                        }
+                        if (isCurrentCoordinator(created) && shouldWriteClipboard) {
+                            clipboardWriter.writeLiveImage(
+                                file = file,
+                                mimeType = item.mimeType ?: "image/png",
+                                hash = item.contentHash
+                            )
+                        }
+                        if (isCurrentCoordinator(created)) {
+                            onReadyToAck()
+                        }
+                    }
+                },
+                onHistoryBatchImageReceived = { item ->
+                    val mediaId = item.mediaId ?: return@AndroidSyncCoordinator
+                    if (mediaStore.getFile(mediaId) != null) return@AndroidSyncCoordinator
+                    serviceScope.launch {
+                        val activePayload = pairingPayload ?: return@launch
+                        if (mediaStore.getFile(mediaId) != null) return@launch
+                        val downloaded = mediaHttpClient.downloadMedia(
+                            payload = activePayload,
+                            phoneDeviceId = phoneDeviceId,
+                            mediaId = mediaId
+                        ) ?: return@launch
+                        try {
+                            mediaStore.save(
+                                mediaId = mediaId,
+                                mimeType = downloaded.mimeType,
+                                bytes = downloaded.bytes,
+                                expectedHash = item.contentHash.ifBlank { null }
+                            )
+                        } catch (ex: Exception) {
+                            log.warn("Rejected lazy history image '$mediaId': ${ex.message ?: ex.javaClass.simpleName}")
+                        }
+                    }
+                },
+                onMediaUploadRequested = { item, onUploaded ->
+                    serviceScope.launch {
+                        val mediaId = item.mediaId ?: run {
+                            onUploaded(false)
+                            return@launch
+                        }
+                        val activePayload = pairingPayload ?: run {
+                            onUploaded(false)
+                            return@launch
+                        }
+                        val bytes = mediaStore.readBytes(mediaId) ?: run {
+                            onUploaded(false)
+                            return@launch
+                        }
+                        val uploaded = mediaHttpClient.uploadMedia(
+                            payload = activePayload,
+                            phoneDeviceId = phoneDeviceId,
+                            mediaId = mediaId,
+                            mimeType = item.mimeType ?: "image/png",
+                            bytes = bytes,
+                            sha256Hex = item.contentHash
+                        )
+                        onUploaded(uploaded)
                     }
                 },
                 onTooLargeSkipped = { message ->
@@ -765,6 +975,15 @@ class ClipBridgeService : Service() {
         }
     }
 
+    private fun updateScreenshotWatcherState() {
+        val shouldRun = securePrefs.autoSendScreenshots && screenshotWatcher.hasPermission()
+        if (shouldRun) {
+            screenshotWatcher.start()
+        } else {
+            screenshotWatcher.stop()
+        }
+    }
+
     private fun updateTailscaleState(tailscaleUp: Boolean) {
         val changed = ClipBridgeStateHolder.state.value.tailscaleUp != tailscaleUp
         if (changed) {
@@ -783,6 +1002,8 @@ class ClipBridgeService : Service() {
         const val ACTION_START = "com.clipbridge.app.action.START"
         const val ACTION_PAUSE_TOGGLE = "com.clipbridge.app.action.PAUSE_TOGGLE"
         const val ACTION_SEND_MANUAL = ClipBridgeIntentActions.ACTION_SEND_MANUAL
+        const val ACTION_SEND_IMAGE = ClipBridgeIntentActions.ACTION_SEND_IMAGE
+        const val ACTION_SET_AUTO_SCREENSHOTS = "com.clipbridge.app.action.SET_AUTO_SCREENSHOTS"
         const val ACTION_PUSH_HISTORY_ITEM = "com.clipbridge.app.action.PUSH_HISTORY_ITEM"
         const val ACTION_PIN = "com.clipbridge.app.action.PIN"
         const val ACTION_DELETE = "com.clipbridge.app.action.DELETE"
@@ -793,6 +1014,7 @@ class ClipBridgeService : Service() {
         const val EXTRA_TEXT = ClipBridgeIntentActions.EXTRA_TEXT
         const val EXTRA_ITEM_ID = "com.clipbridge.app.extra.ITEM_ID"
         const val EXTRA_IS_PINNED = "com.clipbridge.app.extra.IS_PINNED"
+        const val EXTRA_AUTO_SCREENSHOTS_ENABLED = "com.clipbridge.app.extra.AUTO_SCREENSHOTS_ENABLED"
 
         /**
          * Permits cleartext `ws://` dialing exclusively to strict Tailscale IPv4 literals

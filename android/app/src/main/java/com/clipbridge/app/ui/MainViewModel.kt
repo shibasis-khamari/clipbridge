@@ -21,6 +21,7 @@ import com.clipbridge.app.core.PairingAuth
 import com.clipbridge.app.core.PairingPayload
 import com.clipbridge.app.data.HistoryDatabase
 import com.clipbridge.app.data.HistoryRepository
+import com.clipbridge.app.data.LocalMediaStore
 import com.clipbridge.app.data.SecurePrefs
 import com.clipbridge.app.service.ClipBridgeService
 import com.clipbridge.app.service.ClipBridgeStateHolder
@@ -75,6 +76,7 @@ data class ChecklistState(
     val shizukuGranted: Boolean = false,
     val batteryOptIgnored: Boolean = false,
     val notificationsGranted: Boolean = false,
+    val mediaImagesPermissionGranted: Boolean = false,
     val onboardingDone: Boolean = false
 )
 
@@ -91,6 +93,8 @@ data class MainUiState(
     val pairingHost: String? = null,
     val pairingError: String? = null,
     val diagnosticLines: List<String> = emptyList(),
+    val autoSendScreenshots: Boolean = true,
+    val mediaImagesPermissionGranted: Boolean = false,
     val currentScreen: AppScreen = AppScreen.ONBOARDING,
     val scannerReturnScreen: AppScreen = AppScreen.ONBOARDING
 )
@@ -204,7 +208,8 @@ class MainViewModel(
 
     private val appContext: Context = application.applicationContext
     private val securePrefs = SecurePrefs(appContext)
-    private val historyRepository = HistoryRepository(HistoryDatabase.getInstance(appContext))
+    private val mediaStore = LocalMediaStore(File(appContext.filesDir, "media"))
+    private val historyRepository = HistoryRepository(HistoryDatabase.getInstance(appContext), mediaStore)
 
     private val searchQueryFlow = MutableStateFlow("")
     private val filterFlow = MutableStateFlow(HistoryFilter.ALL)
@@ -212,6 +217,7 @@ class MainViewModel(
     private val pairingHostFlow = MutableStateFlow<String?>(null)
     private val pairingErrorFlow = MutableStateFlow<String?>(null)
     private val diagnosticLinesFlow = MutableStateFlow<List<String>>(emptyList())
+    private val autoSendScreenshotsFlow = MutableStateFlow(true)
     private val screenFlow = MutableStateFlow(AppScreen.ONBOARDING)
     private val scannerReturnFlow = MutableStateFlow(AppScreen.ONBOARDING)
 
@@ -228,6 +234,7 @@ class MainViewModel(
         val pairingHost: String?,
         val pairingError: String?,
         val diagnosticLines: List<String>,
+        val autoSendScreenshots: Boolean,
         val currentScreen: AppScreen,
         val scannerReturnScreen: AppScreen
     )
@@ -237,6 +244,7 @@ class MainViewModel(
         pairingHostFlow,
         pairingErrorFlow,
         diagnosticLinesFlow,
+        autoSendScreenshotsFlow,
         screenFlow,
         scannerReturnFlow
     ) { values ->
@@ -246,8 +254,9 @@ class MainViewModel(
             pairingHost = values[1] as String?,
             pairingError = values[2] as String?,
             diagnosticLines = values[3] as List<String>,
-            currentScreen = values[4] as AppScreen,
-            scannerReturnScreen = values[5] as AppScreen
+            autoSendScreenshots = values[4] as Boolean,
+            currentScreen = values[5] as AppScreen,
+            scannerReturnScreen = values[6] as AppScreen
         )
     }
 
@@ -268,6 +277,8 @@ class MainViewModel(
             pairingHost = meta.pairingHost,
             pairingError = meta.pairingError,
             diagnosticLines = meta.diagnosticLines,
+            autoSendScreenshots = meta.autoSendScreenshots,
+            mediaImagesPermissionGranted = meta.checklist.mediaImagesPermissionGranted,
             currentScreen = meta.currentScreen,
             scannerReturnScreen = meta.scannerReturnScreen
         )
@@ -280,6 +291,7 @@ class MainViewModel(
     init {
         val initialPayload = securePrefs.getPairingPayload()
         phoneDeviceId = securePrefs.getOrCreatePhoneDeviceId()
+        autoSendScreenshotsFlow.value = securePrefs.autoSendScreenshots
         pairingHostFlow.value = initialPayload?.host
         val startOnHistory = initialPayload != null && securePrefs.isOnboardingDone
         screenFlow.value = if (startOnHistory) AppScreen.HISTORY else AppScreen.ONBOARDING
@@ -329,6 +341,16 @@ class MainViewModel(
             Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED
 
+        val mediaImagesGranted = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_MEDIA_IMAGES
+        ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+        ) == PackageManager.PERMISSION_GRANTED
+
+        autoSendScreenshotsFlow.value = securePrefs.autoSendScreenshots
+
         checklistFlow.value = ChecklistState(
             tailscaleInstalled = tailscaleInstalled,
             tailscaleUp = tailscaleUp,
@@ -338,9 +360,21 @@ class MainViewModel(
             shizukuGranted = shizukuGranted,
             batteryOptIgnored = batteryOptIgnored,
             notificationsGranted = notificationsGranted,
+            mediaImagesPermissionGranted = mediaImagesGranted,
             onboardingDone = securePrefs.isOnboardingDone
         )
     }
+
+    fun setAutoSendScreenshots(enabled: Boolean) {
+        securePrefs.autoSendScreenshots = enabled
+        autoSendScreenshotsFlow.value = enabled
+        dispatchServiceAction(ClipBridgeService.ACTION_SET_AUTO_SCREENSHOTS) {
+            putExtra(ClipBridgeService.EXTRA_AUTO_SCREENSHOTS_ENABLED, enabled)
+        }
+    }
+
+    fun resolveMediaFile(mediaId: String?): File? =
+        if (mediaId.isNullOrBlank()) null else mediaStore.getFile(mediaId)
 
     fun onSearchQueryChanged(query: String) {
         searchQueryFlow.value = query
@@ -442,7 +476,7 @@ class MainViewModel(
             dispatchServiceAction(ClipBridgeService.ACTION_PUSH_HISTORY_ITEM) {
                 putExtra(ClipBridgeService.EXTRA_ITEM_ID, item.id)
             }
-        } else {
+        } else if (item.contentType != com.clipbridge.app.core.ContentType.IMAGE) {
             // Fallback local copy if somehow unpaired.
             val clipboard = appContext.getSystemService(ClipboardManager::class.java)
             clipboard?.setPrimaryClip(ClipData.newPlainText("ClipBridge", item.text))

@@ -135,6 +135,12 @@ class SecurePrefs(
             prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).apply()
         }
 
+    var autoSendScreenshots: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_SEND_SCREENSHOTS, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_SEND_SCREENSHOTS, value).apply()
+        }
+
     private fun putEncrypted(key: String, plaintext: String) {
         val encoded = cipher.encrypt(plaintext)
         prefs.edit().putString(key, encoded).apply()
@@ -155,5 +161,6 @@ class SecurePrefs(
         private const val KEY_PHONE_DEVICE_ID = "phone_device_id"
         private const val KEY_IS_PAUSED = "is_paused"
         private const val KEY_ONBOARDING_DONE = "onboarding_done"
+        private const val KEY_AUTO_SEND_SCREENSHOTS = "auto_send_screenshots"
     }
 }

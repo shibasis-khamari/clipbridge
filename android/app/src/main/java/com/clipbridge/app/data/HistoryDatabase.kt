@@ -8,6 +8,8 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
  * Room entity mirroring the Windows `items` SQLite schema.
@@ -54,7 +56,17 @@ data class ItemEntity(
     @ColumnInfo(name = "deleted_at_ms")
     val deletedAtMs: Long?,
     @ColumnInfo(name = "updated_at_ms")
-    val updatedAtMs: Long
+    val updatedAtMs: Long,
+    @ColumnInfo(name = "media_id")
+    val mediaId: String? = null,
+    @ColumnInfo(name = "mime_type")
+    val mimeType: String? = null,
+    @ColumnInfo(name = "byte_size", defaultValue = "0")
+    val byteSize: Long = 0L,
+    @ColumnInfo(name = "width", defaultValue = "0")
+    val width: Int = 0,
+    @ColumnInfo(name = "height", defaultValue = "0")
+    val height: Int = 0
 )
 
 /**
@@ -92,7 +104,7 @@ data class LocalMetaEntity(
         SyncStateEntity::class,
         LocalMetaEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = true
 )
 abstract class HistoryDatabase : RoomDatabase() {
@@ -100,6 +112,16 @@ abstract class HistoryDatabase : RoomDatabase() {
 
     companion object {
         const val DEFAULT_DB_NAME = "clipbridge_history.db"
+
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `items` ADD COLUMN `media_id` TEXT")
+                db.execSQL("ALTER TABLE `items` ADD COLUMN `mime_type` TEXT")
+                db.execSQL("ALTER TABLE `items` ADD COLUMN `byte_size` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `items` ADD COLUMN `width` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `items` ADD COLUMN `height` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
 
         @Volatile
         private var sharedInstance: HistoryDatabase? = null
@@ -122,6 +144,7 @@ abstract class HistoryDatabase : RoomDatabase() {
 
         fun create(context: Context, dbName: String = DEFAULT_DB_NAME): HistoryDatabase =
             Room.databaseBuilder(context.applicationContext, HistoryDatabase::class.java, dbName)
+                .addMigrations(MIGRATION_1_2)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()
     }

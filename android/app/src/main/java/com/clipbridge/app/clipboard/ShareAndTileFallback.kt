@@ -4,12 +4,18 @@ import android.app.PendingIntent
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import com.clipbridge.app.core.ClassifyResultKind
 import com.clipbridge.app.core.TextClassifier
+import com.clipbridge.app.data.LocalMediaStore
+import com.clipbridge.app.service.ImageUtils
+import java.io.File
+import java.util.UUID
 
 /**
  * Shared explicit-intent contract decoupling fallback UI components from `ClipBridgeService`
@@ -17,7 +23,13 @@ import com.clipbridge.app.core.TextClassifier
  */
 object ClipBridgeIntentActions {
     const val ACTION_SEND_MANUAL = "com.clipbridge.app.action.SEND_MANUAL"
+    const val ACTION_SEND_IMAGE = "com.clipbridge.app.action.SEND_IMAGE"
     const val EXTRA_TEXT = "com.clipbridge.app.extra.TEXT"
+    const val EXTRA_MEDIA_ID = "com.clipbridge.app.extra.MEDIA_ID"
+    const val EXTRA_MIME_TYPE = "com.clipbridge.app.extra.MIME_TYPE"
+    const val EXTRA_MEDIA_HASH = "com.clipbridge.app.extra.MEDIA_HASH"
+    const val EXTRA_IMAGE_WIDTH = "com.clipbridge.app.extra.IMAGE_WIDTH"
+    const val EXTRA_IMAGE_HEIGHT = "com.clipbridge.app.extra.IMAGE_HEIGHT"
     const val EXTRA_CAPTURE_CLIPBOARD = "com.clipbridge.app.extra.CAPTURE_CLIPBOARD"
     const val TARGET_SERVICE_CLASS = "com.clipbridge.app.service.ClipBridgeService"
 
@@ -26,6 +38,23 @@ object ClipBridgeIntentActions {
             .setClassName(context, TARGET_SERVICE_CLASS)
             .setAction(ACTION_SEND_MANUAL)
             .putExtra(EXTRA_TEXT, text)
+
+    fun buildSendImageIntent(
+        context: Context,
+        mediaId: String,
+        mimeType: String,
+        sha256Hex: String,
+        width: Int,
+        height: Int
+    ): Intent =
+        Intent()
+            .setClassName(context, TARGET_SERVICE_CLASS)
+            .setAction(ACTION_SEND_IMAGE)
+            .putExtra(EXTRA_MEDIA_ID, mediaId)
+            .putExtra(EXTRA_MIME_TYPE, mimeType)
+            .putExtra(EXTRA_MEDIA_HASH, sha256Hex)
+            .putExtra(EXTRA_IMAGE_WIDTH, width)
+            .putExtra(EXTRA_IMAGE_HEIGHT, height)
 }
 
 /**
@@ -50,8 +79,16 @@ class ShareCaptureActivity : ComponentActivity() {
 
     private fun captureAndForward() {
         try {
-            val rawText = if (intent?.action == Intent.ACTION_SEND) {
-                extractSharedText(intent)
+            val incomingIntent = intent
+            if (incomingIntent?.action == Intent.ACTION_SEND &&
+                incomingIntent.type?.startsWith("image/") == true
+            ) {
+                captureAndForwardImage(incomingIntent)
+                return
+            }
+
+            val rawText = if (incomingIntent?.action == Intent.ACTION_SEND) {
+                extractSharedText(incomingIntent)
             } else {
                 readForegroundClipboardText()
             }
@@ -78,6 +115,49 @@ class ShareCaptureActivity : ComponentActivity() {
         }
     }
 
+    private fun captureAndForwardImage(source: Intent) {
+        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            source.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            source.getParcelableExtra(Intent.EXTRA_STREAM)
+        } ?: source.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+
+        if (uri == null) {
+            showToast("No image to send")
+            return
+        }
+
+        val prepared = ImageUtils.prepareFromUri(contentResolver, uri)
+        if (prepared == null) {
+            showToast("Image is unsupported or too large")
+            return
+        }
+
+        val mediaId = UUID.randomUUID().toString()
+        try {
+            val mediaStore = LocalMediaStore(File(filesDir, "media"))
+            mediaStore.save(mediaId, prepared.mimeType, prepared.bytes, prepared.sha256Hex)
+        } catch (_: Exception) {
+            showToast("Could not save image")
+            return
+        }
+
+        val serviceIntent = ClipBridgeIntentActions.buildSendImageIntent(
+            context = this,
+            mediaId = mediaId,
+            mimeType = prepared.mimeType,
+            sha256Hex = prepared.sha256Hex,
+            width = prepared.width,
+            height = prepared.height
+        )
+        if (startServiceSafely(serviceIntent)) {
+            showToast("Sending image to laptop")
+        } else {
+            showToast("Could not send image")
+        }
+    }
+
     private fun extractSharedText(source: Intent): String? {
         source.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let { return it.toString() }
         val clip = source.clipData ?: return null
@@ -95,7 +175,11 @@ class ShareCaptureActivity : ComponentActivity() {
 
     private fun dispatchToService(text: String): Boolean {
         val serviceIntent = ClipBridgeIntentActions.buildSendManualIntent(this, text)
-        return try {
+        return startServiceSafely(serviceIntent)
+    }
+
+    private fun startServiceSafely(serviceIntent: Intent): Boolean =
+        try {
             startForegroundService(serviceIntent)
             true
         } catch (_: Exception) {
@@ -106,7 +190,6 @@ class ShareCaptureActivity : ComponentActivity() {
                 false
             }
         }
-    }
 
     private fun showToast(message: String) {
         Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()

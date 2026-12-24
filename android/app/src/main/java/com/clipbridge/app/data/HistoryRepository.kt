@@ -13,7 +13,10 @@ import java.util.concurrent.Callable
  * OTP refusal, idempotent replay, top-item dedup, clear-unpinned watermark, literal substring
  * search, tombstone-inclusive catch-up, and overflow-safe retention pruning.
  */
-class HistoryRepository(private val db: HistoryDatabase) {
+class HistoryRepository(
+    private val db: HistoryDatabase,
+    private val mediaStore: LocalMediaStore? = null
+) {
     private val dao = db.historyDao()
 
     /**
@@ -109,27 +112,55 @@ class HistoryRepository(private val db: HistoryDatabase) {
     }
 
     /**
-     * Tombstones an active item with [deletedAtMs].
+     * Tombstones an active item with [deletedAtMs] and deletes its local media file if unreferenced.
      */
     fun deleteItem(id: String, deletedAtMs: Long): Boolean {
         require(id.isNotBlank()) { "id must not be blank." }
-        return db.runInTransaction(Callable {
-            dao.markDeleted(id, deletedAtMs) > 0
+        var orphanedMediaId: String? = null
+        val deleted = db.runInTransaction(Callable {
+            val existing = dao.getById(id)
+            val changed = dao.markDeleted(id, deletedAtMs) > 0
+            if (changed && existing?.mediaId != null && dao.countActiveReferencesToMedia(existing.mediaId) == 0) {
+                orphanedMediaId = existing.mediaId
+            }
+            changed
         })
+        orphanedMediaId?.let { mediaStore?.delete(it) }
+        return deleted
     }
 
     /**
-     * Tombstones all non-pinned active items at or before [clearedBeforeMs] and advances the watermark.
+     * Tombstones all non-pinned active items at or before [clearedBeforeMs], advances the watermark,
+     * and deletes any unreferenced media files from disk.
      */
     fun applyClearUnpinned(clearedBeforeMs: Long, originDeviceId: String): Int {
         require(originDeviceId.isNotBlank()) { "originDeviceId must not be blank." }
-        return db.runInTransaction(Callable {
+        val cleared = db.runInTransaction(Callable {
             val currentWatermark = getLocalMetaLong(CLEAR_WATERMARK_KEY)
             val newWatermark = maxOf(currentWatermark, clearedBeforeMs)
             dao.putLocalMeta(LocalMetaEntity(key = CLEAR_WATERMARK_KEY, value = newWatermark.toString()))
             dao.clearUnpinnedBefore(clearedBeforeMs)
         })
+        if (cleared > 0 && mediaStore != null) {
+            mediaStore.deleteUnreferenced(getReferencedMediaIds())
+        }
+        return cleared
     }
+
+    /**
+     * Returns all media IDs referenced by active pinned items.
+     */
+    fun getPinnedMediaIds(): Set<String> = dao.getPinnedMediaIds().toSet()
+
+    /**
+     * Returns all media IDs referenced by any active (non-deleted) item.
+     */
+    fun getReferencedMediaIds(): Set<String> = dao.getReferencedMediaIds().toSet()
+
+    /**
+     * Returns the item with [id], or null if missing.
+     */
+    fun getById(id: String): ClipItem? = dao.getById(id)?.toDomain()
 
     /**
      * Returns the highest acknowledged sequence number for [peerDeviceId], or `0L` if none.
@@ -208,18 +239,26 @@ class HistoryRepository(private val db: HistoryDatabase) {
         require(maxNonPinned >= 0) { "maxNonPinned must be non-negative." }
         require(maxAgeDays >= 0L) { "maxAgeDays must be non-negative." }
 
-        return db.runInTransaction(Callable {
-            var pruned = 0
+        val pruned = db.runInTransaction(Callable {
+            var count = 0
             if (maxAgeDays <= Long.MAX_VALUE / MILLIS_PER_DAY) {
                 val ageMs = maxAgeDays * MILLIS_PER_DAY
                 if (nowMs >= Long.MIN_VALUE + ageMs) {
                     val cutoffMs = nowMs - ageMs
-                    pruned += dao.deleteExpiredNonPinned(cutoffMs)
+                    count += dao.deleteExpiredNonPinned(cutoffMs)
                 }
             }
-            pruned += dao.deleteExcessNonPinned(maxNonPinned)
-            pruned
+            count += dao.deleteExcessNonPinned(maxNonPinned)
+            count
         })
+        if (mediaStore != null) {
+            mediaStore.deleteUnreferenced(getReferencedMediaIds())
+            mediaStore.prune(
+                nowMs = nowMs,
+                protectedMediaIds = getPinnedMediaIds()
+            )
+        }
+        return pruned
     }
 
     private fun getLocalMetaLong(key: String): Long =
@@ -229,12 +268,14 @@ class HistoryRepository(private val db: HistoryDatabase) {
         HistoryFilter.ALL -> 0
         HistoryFilter.LINKS -> 1
         HistoryFilter.PINNED -> 2
+        HistoryFilter.IMAGES -> 3
     }
 
     private fun ClipItem.toEntity(): ItemEntity {
         val dbContentType = when (contentType) {
             ContentType.TEXT -> "text"
             ContentType.URL -> "url"
+            ContentType.IMAGE -> "image"
             ContentType.OTP -> throw IllegalArgumentException("OTP items must never be persisted.")
         }
         return ItemEntity(
@@ -248,7 +289,12 @@ class HistoryRepository(private val db: HistoryDatabase) {
             isPinned = isPinned,
             isDeleted = isDeleted,
             deletedAtMs = deletedAtMs,
-            updatedAtMs = updatedAtMs
+            updatedAtMs = updatedAtMs,
+            mediaId = mediaId,
+            mimeType = mimeType,
+            byteSize = byteSize,
+            width = width,
+            height = height
         )
     }
 
@@ -256,6 +302,7 @@ class HistoryRepository(private val db: HistoryDatabase) {
         val domainContentType = when (contentType) {
             "text" -> ContentType.TEXT
             "url" -> ContentType.URL
+            "image" -> ContentType.IMAGE
             else -> throw IllegalStateException("Unsupported persisted content_type '$contentType'.")
         }
         return ClipItem(
@@ -269,7 +316,12 @@ class HistoryRepository(private val db: HistoryDatabase) {
             isPinned = isPinned,
             isDeleted = isDeleted,
             deletedAtMs = deletedAtMs,
-            updatedAtMs = updatedAtMs
+            updatedAtMs = updatedAtMs,
+            mediaId = mediaId,
+            mimeType = mimeType,
+            byteSize = byteSize,
+            width = width,
+            height = height
         )
     }
 

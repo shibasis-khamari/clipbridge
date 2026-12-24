@@ -9,13 +9,15 @@ import kotlinx.serialization.Serializable
 enum class ContentType(val wireName: String) {
     TEXT("text"),
     URL("url"),
-    OTP("otp");
+    OTP("otp"),
+    IMAGE("image");
 
     companion object {
         fun fromWireName(value: String): ContentType? = when (value) {
             "text" -> TEXT
             "url" -> URL
             "otp" -> OTP
+            "image" -> IMAGE
             else -> null
         }
     }
@@ -36,6 +38,7 @@ enum class ClassifyResultKind {
 enum class HistoryFilter {
     ALL,
     LINKS,
+    IMAGES,
     PINNED
 }
 
@@ -74,7 +77,12 @@ data class ClipItem(
     val isPinned: Boolean,
     val isDeleted: Boolean,
     val deletedAtMs: Long?,
-    val updatedAtMs: Long
+    val updatedAtMs: Long,
+    val mediaId: String? = null,
+    val mimeType: String? = null,
+    val byteSize: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0
 )
 
 /**

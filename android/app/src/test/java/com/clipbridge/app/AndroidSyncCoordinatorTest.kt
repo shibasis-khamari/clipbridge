@@ -195,15 +195,15 @@ class AndroidSyncCoordinatorTest {
             )
         }
 
-        // Unknown future content_type ("image") safely ignored without throwing or acking.
+        // Unknown future content_type ("future_type") safely ignored without throwing or acking.
         val beforeCount = sent.size
         coordinator.handleIncomingMessage(
             SyncProtocol.encode(
                 SyncMessage.ClipPush(
-                    id = "img-1",
+                    id = "future-1",
                     seq = 99L,
                     originDeviceId = "laptop-1",
-                    contentType = "image",
+                    contentType = "future_type",
                     persistInHistory = true,
                     text = "",
                     contentHash = "abc",
@@ -613,6 +613,96 @@ class AndroidSyncCoordinatorTest {
         assertTrue(statuses.isEmpty())
         assertTrue(notices.isEmpty())
         assertTrue(repo.search("", HistoryFilter.ALL).isEmpty())
+    }
+
+    @Test
+    fun imageClipPushInboundReplayIdempotencyAndHistoryBatchLazyFetch() {
+        val sent = mutableListOf<String>()
+        val sender: (String) -> Boolean = { sent.add(it); true }
+        val remoteImages = mutableListOf<Pair<String, Boolean>>()
+        val lazyImages = mutableListOf<String>()
+
+        val coordinator = AndroidSyncCoordinator(
+            localDeviceId = "phone-1",
+            deviceName = "Test Phone",
+            expectedPeerDeviceId = "laptop-1",
+            pairingSecretBase64 = secret,
+            historyRepository = repo,
+            echoSuppressor = EchoSuppressor(clockMs = { nowMs }),
+            clockMs = { nowMs },
+            onRemoteImageReceived = { item, shouldWrite, onReadyToAck ->
+                remoteImages.add(item.id to shouldWrite)
+                onReadyToAck()
+            },
+            onHistoryBatchImageReceived = { item ->
+                lazyImages.add(item.id)
+            }
+        )
+        completeHandshake(coordinator, sender)
+        sent.clear()
+
+        val mediaId = "550e8400-e29b-41d4-a716-446655440000"
+        val push = SyncProtocol.encode(
+            SyncMessage.ClipPush(
+                id = "img-live-1",
+                seq = 1L,
+                originDeviceId = "laptop-1",
+                contentType = "image",
+                persistInHistory = true,
+                text = "",
+                contentHash = "abcdef0123456789",
+                createdAtMs = nowMs,
+                mediaId = mediaId,
+                mimeType = "image/png",
+                byteSize = 1234L,
+                width = 800,
+                height = 600
+            )
+        )
+
+        coordinator.handleIncomingMessage(push, sender)
+        assertEquals(listOf("img-live-1" to true), remoteImages)
+        assertEquals(1, sent.size)
+        assertTrue(SyncProtocol.decode(sent[0]) is SyncMessage.Ack)
+        assertEquals(1, repo.search("", HistoryFilter.IMAGES).size)
+
+        // Exact replay must NOT re-trigger live clipboard write.
+        sent.clear()
+        coordinator.handleIncomingMessage(push, sender)
+        assertEquals(1, remoteImages.size)
+        assertEquals(listOf("img-live-1"), lazyImages)
+        assertEquals(1, sent.size)
+        assertTrue(SyncProtocol.decode(sent[0]) is SyncMessage.Ack)
+
+        // history_batch image item triggers lazy download only (never clipboard write).
+        val mediaId2 = "11111111-2222-3333-4444-555555555555"
+        coordinator.handleIncomingMessage(
+            SyncProtocol.encode(
+                SyncMessage.HistoryBatch(
+                    listOf(
+                        WireHistoryItem(
+                            id = "img-hb-1",
+                            originDeviceId = "laptop-1",
+                            seq = 2L,
+                            contentType = "image",
+                            text = "",
+                            contentHash = "fedcba9876543210",
+                            createdAtMs = nowMs + 10L,
+                            isPinned = false,
+                            mediaId = mediaId2,
+                            mimeType = "image/jpeg",
+                            byteSize = 5555L,
+                            width = 1080,
+                            height = 2400
+                        )
+                    )
+                )
+            ),
+            sender
+        )
+        assertEquals(1, remoteImages.size)
+        assertTrue(lazyImages.contains("img-hb-1"))
+        assertEquals(2, repo.search("", HistoryFilter.IMAGES).size)
     }
 
     private fun createCoordinator(

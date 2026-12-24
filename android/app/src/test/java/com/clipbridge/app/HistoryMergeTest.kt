@@ -11,6 +11,7 @@ import com.clipbridge.app.core.PairingPayload
 import com.clipbridge.app.core.TextClassifier
 import com.clipbridge.app.data.HistoryDatabase
 import com.clipbridge.app.data.HistoryRepository
+import com.clipbridge.app.data.LocalMediaStore
 import com.clipbridge.app.data.SecurePrefs
 import com.clipbridge.app.data.ValueCipher
 import org.junit.After
@@ -415,5 +416,97 @@ class HistoryMergeTest {
 
         prefs.setPairingPayload(null)
         assertNull(prefs.getPairingPayload())
+        assertTrue(prefs.autoSendScreenshots)
+        prefs.autoSendScreenshots = false
+        assertFalse(prefs.autoSendScreenshots)
+    }
+
+    @Test
+    fun migration1To2AddsMediaColumnsAndPreservesExistingRows() {
+        val dbFile = File.createTempFile("clipbridge-mig12-", ".db", context.cacheDir)
+        try {
+            // Create a real v1 database file matching schemas/1.json.
+            val rawDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+            rawDb.execSQL(
+                "CREATE TABLE IF NOT EXISTS `items` (`id` TEXT NOT NULL, `origin_device_id` TEXT NOT NULL, `seq` INTEGER NOT NULL, `content_type` TEXT NOT NULL, `text` TEXT NOT NULL, `content_hash` TEXT NOT NULL, `created_at_ms` INTEGER NOT NULL, `is_pinned` INTEGER NOT NULL, `is_deleted` INTEGER NOT NULL, `deleted_at_ms` INTEGER, `updated_at_ms` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+            )
+            rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `ix_items_origin_seq` ON `items` (`origin_device_id`, `seq`)")
+            rawDb.execSQL("CREATE INDEX IF NOT EXISTS `ix_items_deleted_pinned_created` ON `items` (`is_deleted` ASC, `is_pinned` ASC, `created_at_ms` DESC)")
+            rawDb.execSQL("CREATE INDEX IF NOT EXISTS `ix_items_origin_updated` ON `items` (`origin_device_id`, `updated_at_ms`)")
+            rawDb.execSQL("CREATE TABLE IF NOT EXISTS `sync_state` (`peer_device_id` TEXT NOT NULL, `last_acked_seq` INTEGER NOT NULL DEFAULT 0, `last_cleared_before_ms` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`peer_device_id`))")
+            rawDb.execSQL("CREATE TABLE IF NOT EXISTS `local_meta` (`key` TEXT NOT NULL, `value` TEXT NOT NULL, PRIMARY KEY(`key`))")
+            rawDb.execSQL(
+                "INSERT INTO items (id, origin_device_id, seq, content_type, text, content_hash, created_at_ms, is_pinned, is_deleted, deleted_at_ms, updated_at_ms) VALUES ('legacy-1', 'laptop-1', 1, 'text', 'hello v1', 'hashv1', 1000, 1, 0, NULL, 1000)"
+            )
+            rawDb.version = 1
+            rawDb.close()
+
+            val migratedDb = Room.databaseBuilder(context, HistoryDatabase::class.java, dbFile.absolutePath)
+                .addMigrations(HistoryDatabase.MIGRATION_1_2)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val migratedRepo = HistoryRepository(migratedDb)
+                val rows = migratedRepo.search("", HistoryFilter.ALL)
+                assertEquals(1, rows.size)
+                assertEquals("legacy-1", rows[0].id)
+                assertEquals("hello v1", rows[0].text)
+                assertNull(rows[0].mediaId)
+                assertNull(rows[0].mimeType)
+                assertEquals(0L, rows[0].byteSize)
+                assertEquals(0, rows[0].width)
+                assertEquals(0, rows[0].height)
+            } finally {
+                migratedDb.close()
+            }
+        } finally {
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun imageFilterAndDeleteAndClearUnpinnedCleanUpOrphanedMediaFiles() {
+        val mediaDir = File(context.cacheDir, "test-media-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val mediaStore = LocalMediaStore(mediaDir)
+            val mediaRepo = HistoryRepository(db, mediaStore)
+
+            val id1 = "10000000-0000-0000-0000-000000000001"
+            val id2 = "20000000-0000-0000-0000-000000000002"
+            val id3 = "30000000-0000-0000-0000-000000000003"
+            val bytes1 = byteArrayOf(1, 2, 3, 4)
+            val bytes2 = byteArrayOf(5, 6, 7, 8)
+            val bytes3 = byteArrayOf(9, 10, 11, 12)
+            val hash1 = mediaStore.save(id1, "image/png", bytes1).second
+            val hash2 = mediaStore.save(id2, "image/jpeg", bytes2).second
+            val hash3 = mediaStore.save(id3, "image/webp", bytes3).second
+
+            mediaRepo.upsertItem(makeItem("t-1", "laptop-1", 1L, ContentType.TEXT, "text item", createdAtMs = 1000L))
+            mediaRepo.upsertItem(
+                ClipItem("img-1", "phone-1", 1L, ContentType.IMAGE, "", hash1, 2000L, false, false, null, 2000L, id1, "image/png", 4L, 1080, 2400)
+            )
+            mediaRepo.upsertItem(
+                ClipItem("img-2", "phone-1", 2L, ContentType.IMAGE, "", hash2, 3000L, true, false, null, 3000L, id2, "image/jpeg", 4L, 800, 600)
+            )
+            mediaRepo.upsertItem(
+                ClipItem("img-3", "phone-1", 3L, ContentType.IMAGE, "", hash3, 4000L, false, false, null, 4000L, id3, "image/webp", 4L, 400, 300)
+            )
+
+            assertEquals(listOf("img-3", "img-2", "img-1"), mediaRepo.search("", HistoryFilter.IMAGES).map { it.id })
+            assertEquals(setOf(id2), mediaRepo.getPinnedMediaIds())
+
+            // Deleting img-1 unlinks its file from disk.
+            assertTrue(mediaRepo.deleteItem("img-1", 5000L))
+            assertNull(mediaStore.getFile(id1))
+            assertNotNull(mediaStore.getFile(id2))
+            assertNotNull(mediaStore.getFile(id3))
+
+            // clearUnpinned removes img-3's file but preserves pinned img-2's file.
+            mediaRepo.applyClearUnpinned(6000L, "phone-1")
+            assertNotNull(mediaStore.getFile(id2))
+            assertNull(mediaStore.getFile(id3))
+        } finally {
+            mediaDir.deleteRecursively()
+        }
     }
 }

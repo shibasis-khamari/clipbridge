@@ -221,11 +221,79 @@ class SyncProtocolTest {
             SyncProtocol.decode("""{"v":1,"type":"unknown_type"}""")
         }
 
-        // Schema v1 Section 8: forward-compatible future content_type ("image") does not throw.
+        // Schema v1 Section 8: forward-compatible future content_type ("audio") does not throw.
         val futurePush = SyncProtocol.decode(
-            """{"v":1,"type":"clip_push","id":"img-1","seq":9,"origin_device_id":"laptop-1","content_type":"image","persist_in_history":true,"text":"","content_hash":"abc","created_at_ms":1000}"""
+            """{"v":1,"type":"clip_push","id":"aud-1","seq":9,"origin_device_id":"laptop-1","content_type":"audio","persist_in_history":true,"text":"","content_hash":"abc","created_at_ms":1000}"""
         ) as SyncMessage.ClipPush
-        assertEquals("image", futurePush.contentType)
+        assertEquals("audio", futurePush.contentType)
+    }
+
+    @Test
+    fun imageClipPushAndHistoryBatchRoundTripWithMediaFields() {
+        val imgPush = SyncMessage.ClipPush(
+            id = "img-1",
+            seq = 12L,
+            originDeviceId = "phone-1",
+            contentType = "image",
+            persistInHistory = true,
+            text = "",
+            contentHash = "deadbeef",
+            createdAtMs = 1_735_000_005_000L,
+            mediaId = "550e8400-e29b-41d4-a716-446655440000",
+            mimeType = "image/png",
+            byteSize = 42_000L,
+            width = 1080,
+            height = 2400
+        )
+        val json = SyncProtocol.encode(imgPush)
+        val obj = Json.parseToJsonElement(json).jsonObject
+        assertEquals("image", obj["content_type"]!!.jsonPrimitive.content)
+        assertEquals("", obj["text"]!!.jsonPrimitive.content)
+        assertEquals("550e8400-e29b-41d4-a716-446655440000", obj["media_id"]!!.jsonPrimitive.content)
+        assertEquals("image/png", obj["mime_type"]!!.jsonPrimitive.content)
+        assertEquals(42_000L, obj["byte_size"]!!.jsonPrimitive.long)
+        assertEquals(1080, obj["width"]!!.jsonPrimitive.int)
+        assertEquals(2400, obj["height"]!!.jsonPrimitive.int)
+        assertEquals(true, obj["persist_in_history"]!!.jsonPrimitive.boolean)
+        assertEquals(imgPush, SyncProtocol.decode(json))
+
+        // Text clip_push omits media fields for v1 compatibility.
+        val textJson = SyncProtocol.encode(
+            SyncMessage.ClipPush(
+                id = "t-1",
+                seq = 1L,
+                originDeviceId = "laptop-1",
+                contentType = "text",
+                persistInHistory = true,
+                text = "hi",
+                contentHash = "abc",
+                createdAtMs = 100L
+            )
+        )
+        val textObj = Json.parseToJsonElement(textJson).jsonObject
+        assertTrue("media_id" !in textObj)
+
+        val batch = SyncMessage.HistoryBatch(
+            items = listOf(
+                WireHistoryItem(
+                    id = "img-b1",
+                    originDeviceId = "laptop-1",
+                    seq = 5L,
+                    contentType = "image",
+                    text = "",
+                    contentHash = "cafebabe",
+                    createdAtMs = 2_000L,
+                    isPinned = true,
+                    mediaId = "11111111-2222-3333-4444-555555555555",
+                    mimeType = "image/webp",
+                    byteSize = 12_345L,
+                    width = 640,
+                    height = 480
+                )
+            )
+        )
+        val batchJson = SyncProtocol.encode(batch)
+        assertEquals(batch, SyncProtocol.decode(batchJson))
     }
 
     @Test

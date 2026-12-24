@@ -7,10 +7,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import androidx.core.content.FileProvider
 import com.clipbridge.app.core.DiagnosticLog
 import com.clipbridge.app.core.EchoSuppressor
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -27,6 +30,7 @@ class ClipboardWriter internal constructor(
     private val onFallbackCopyNeeded: (text: String) -> Unit,
     private val isLocked: () -> Boolean,
     private val setPrimaryClip: (text: String) -> Unit,
+    private val setPrimaryImageClip: (file: File, mimeType: String) -> Unit = { _, _ -> },
     private val registerUnlockReceiver: (onUnlocked: () -> Unit) -> Unit,
     private val unregisterUnlockReceiver: () -> Unit
 ) {
@@ -54,6 +58,7 @@ class ClipboardWriter internal constructor(
         onFallbackCopyNeeded = onFallbackCopyNeeded,
         isLocked = { isKeyguardLocked(appContext) },
         setPrimaryClip = { text -> writePrimaryClipOnMainThread(appContext, text) },
+        setPrimaryImageClip = { file, mimeType -> writePrimaryImageClipOnMainThread(appContext, file, mimeType) },
         registerUnlockReceiver = registrar::register,
         unregisterUnlockReceiver = registrar::unregister
     )
@@ -64,34 +69,48 @@ class ClipboardWriter internal constructor(
 
     fun writeLiveText(text: String, hash: String) {
         if (isLocked()) {
-            queuePendingForUnlock(PendingClip(text, hash))
+            queuePendingForUnlock(PendingClip.Text(text, hash))
             log.info("Keyguard locked; queued remote clipboard write for unlock")
             return
         }
 
         val outcome = attemptWrite(text, hash)
         when (outcome) {
-            WriteOutcome.SUCCEEDED -> {
-                val shouldUnregister = synchronized(gate) {
-                    if (pendingClip == null && receiverRegistered) {
-                        receiverRegistered = false
-                        true
-                    } else {
-                        false
-                    }
-                }
-                if (shouldUnregister) {
-                    safeUnregisterReceiver()
-                }
-            }
+            WriteOutcome.SUCCEEDED -> unregisterIfIdle()
 
             WriteOutcome.FAILED_LOCKED -> {
-                queuePendingForUnlock(PendingClip(text, hash))
+                queuePendingForUnlock(PendingClip.Text(text, hash))
                 log.warn("Clipboard write failed while locked; queued for unlock")
             }
 
             WriteOutcome.FAILED_UNLOCKED -> {
                 onFallbackCopyNeeded(text)
+            }
+        }
+    }
+
+    /**
+     * Writes an image file to the system clipboard via `FileProvider` URI.
+     * Records [hash] in [EchoSuppressor] immediately BEFORE `setPrimaryClip`,
+     * and queues for `ACTION_USER_PRESENT` retry if the device is locked.
+     */
+    fun writeLiveImage(file: File, mimeType: String, hash: String) {
+        if (isLocked()) {
+            queuePendingForUnlock(PendingClip.Image(file, mimeType, hash))
+            log.info("Keyguard locked; queued remote image clipboard write for unlock")
+            return
+        }
+
+        when (attemptWriteImage(file, mimeType, hash)) {
+            WriteOutcome.SUCCEEDED -> unregisterIfIdle()
+
+            WriteOutcome.FAILED_LOCKED -> {
+                queuePendingForUnlock(PendingClip.Image(file, mimeType, hash))
+                log.warn("Image clipboard write failed while locked; queued for unlock")
+            }
+
+            WriteOutcome.FAILED_UNLOCKED -> {
+                log.warn("Image clipboard write failed while unlocked; image remains available in History")
             }
         }
     }
@@ -109,7 +128,11 @@ class ClipboardWriter internal constructor(
             return
         }
 
-        when (attemptWrite(next.text, next.hash)) {
+        val outcome = when (next) {
+            is PendingClip.Text -> attemptWrite(next.text, next.hash)
+            is PendingClip.Image -> attemptWriteImage(next.file, next.mimeType, next.hash)
+        }
+        when (outcome) {
             WriteOutcome.SUCCEEDED -> {
                 log.info("Flushed pending remote clipboard write after unlock")
                 unregisterIfIdle()
@@ -122,7 +145,9 @@ class ClipboardWriter internal constructor(
 
             WriteOutcome.FAILED_UNLOCKED -> {
                 unregisterIfIdle()
-                onFallbackCopyNeeded(next.text)
+                if (next is PendingClip.Text) {
+                    onFallbackCopyNeeded(next.text)
+                }
             }
         }
     }
@@ -154,6 +179,23 @@ class ClipboardWriter internal constructor(
                 WriteOutcome.FAILED_LOCKED
             } else {
                 log.error("Clipboard write failed while unlocked: $detail")
+                WriteOutcome.FAILED_UNLOCKED
+            }
+        }
+    }
+
+    private fun attemptWriteImage(file: File, mimeType: String, hash: String): WriteOutcome {
+        return try {
+            // Record hash BEFORE touching the system clipboard so resulting OS event is suppressed.
+            echoSuppressor.recordRemoteWrite(hash)
+            setPrimaryImageClip(file, mimeType)
+            WriteOutcome.SUCCEEDED
+        } catch (t: Throwable) {
+            val detail = t.message ?: t.javaClass.simpleName
+            if (isLocked()) {
+                WriteOutcome.FAILED_LOCKED
+            } else {
+                log.error("Image clipboard write failed while unlocked: $detail")
                 WriteOutcome.FAILED_UNLOCKED
             }
         }
@@ -224,7 +266,10 @@ class ClipboardWriter internal constructor(
         }
     }
 
-    private data class PendingClip(val text: String, val hash: String)
+    private sealed class PendingClip {
+        data class Text(val text: String, val hash: String) : PendingClip()
+        data class Image(val file: File, val mimeType: String, val hash: String) : PendingClip()
+    }
 
     private enum class WriteOutcome {
         SUCCEEDED,
@@ -272,6 +317,46 @@ class ClipboardWriter internal constructor(
             val manager = context.getSystemService(ClipboardManager::class.java)
                 ?: throw IllegalStateException("ClipboardManager service unavailable")
             manager.setPrimaryClip(ClipData.newPlainText(CLIP_LABEL, text))
+        }
+
+        fun writePrimaryImageClipOnMainThread(context: Context, file: File, mimeType: String) {
+            val mainLooper = Looper.getMainLooper()
+            if (Looper.myLooper() == mainLooper) {
+                applyPrimaryImageClip(context, file, mimeType)
+                return
+            }
+
+            val latch = CountDownLatch(1)
+            var failure: Throwable? = null
+            val posted = Handler(mainLooper).post {
+                try {
+                    applyPrimaryImageClip(context, file, mimeType)
+                } catch (t: Throwable) {
+                    failure = t
+                } finally {
+                    latch.countDown()
+                }
+            }
+            if (!posted) {
+                throw IllegalStateException("Failed to post image clipboard write to main thread")
+            }
+            if (!latch.await(MAIN_THREAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                throw IllegalStateException("Timed out waiting for main-thread image clipboard write")
+            }
+            failure?.let { throw it }
+        }
+
+        private fun applyPrimaryImageClip(context: Context, file: File, mimeType: String) {
+            val manager = context.getSystemService(ClipboardManager::class.java)
+                ?: throw IllegalStateException("ClipboardManager service unavailable")
+            val authority = "${context.packageName}.fileprovider"
+            val uri: Uri = FileProvider.getUriForFile(context, authority, file)
+            val clip = ClipData.newUri(context.contentResolver, "ClipBridge image", uri)
+            // Keep mimeType parameter referenced for future ClipDescription metadata compatibility.
+            if (mimeType.isBlank()) {
+                throw IllegalArgumentException("mimeType must not be blank")
+            }
+            manager.setPrimaryClip(clip)
         }
 
         private class UnlockReceiverRegistrar(

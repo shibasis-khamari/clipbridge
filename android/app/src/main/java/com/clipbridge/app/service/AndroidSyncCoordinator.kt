@@ -13,6 +13,7 @@ import com.clipbridge.app.core.SyncProtocol
 import com.clipbridge.app.core.TextClassifier
 import com.clipbridge.app.core.WireHistoryItem
 import com.clipbridge.app.data.HistoryRepository
+import com.clipbridge.app.data.LocalMediaStore
 import java.util.ArrayDeque
 import java.util.UUID
 
@@ -34,6 +35,9 @@ class AndroidSyncCoordinator(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val log: DiagnosticLog = DiagnosticLog(),
     private val onRemoteClipboardApply: (normalizedText: String, hash: String) -> Unit = { _, _ -> },
+    private val onRemoteImageReceived: (item: ClipItem, shouldWriteClipboard: Boolean, onReadyToAck: () -> Unit) -> Unit = { _, _, onReady -> onReady() },
+    private val onHistoryBatchImageReceived: (item: ClipItem) -> Unit = {},
+    private val onMediaUploadRequested: (item: ClipItem, onUploaded: (Boolean) -> Unit) -> Unit = { _, onDone -> onDone(true) },
     private val onTooLargeSkipped: (message: String) -> Unit = {},
     private val onStatusChanged: (status: ConnectionStatus, detail: String) -> Unit = { _, _ -> },
     private val onHistoryChanged: () -> Unit = {},
@@ -356,6 +360,103 @@ class AndroidSyncCoordinator(
     }
 
     /**
+     * Handles a locally captured/shared image whose bytes are already staged in [LocalMediaStore].
+     * Persists metadata to Room, invokes [onMediaUploadRequested] asynchronously (never blocking WS text frames),
+     * and emits WS `clip_push` with `content_type = "image"` once the HTTP PUT succeeds.
+     */
+    fun handleLocalImage(
+        mediaId: String,
+        mimeType: String,
+        byteSize: Long,
+        width: Int,
+        height: Int,
+        sha256Hex: String,
+        forcePushFromHistory: Boolean = false
+    ) {
+        if (isDetached || isPaused) {
+            return
+        }
+        if (!LocalMediaStore.validateMediaId(mediaId)) {
+            log.warn("Rejected local image with invalid mediaId '$mediaId'.")
+            return
+        }
+        val normalizedMime = LocalMediaStore.normalizeMimeType(mimeType) ?: run {
+            log.warn("Rejected local image with unsupported mimeType '$mimeType'.")
+            return
+        }
+        if (byteSize <= 0L || byteSize > LocalMediaStore.MAX_IMAGE_BYTES) {
+            log.warn("Skipped image exceeding ${LocalMediaStore.MAX_IMAGE_BYTES} bytes (got $byteSize).")
+            if (!isDetached) {
+                onTooLargeSkipped(NOTICE_TOO_LARGE_IMAGE)
+            }
+            return
+        }
+        val normalizedHash = sha256Hex.lowercase()
+        if (!forcePushFromHistory && echoSuppressor.shouldIgnoreLocalChange(normalizedHash)) {
+            return
+        }
+
+        echoSuppressor.recordLocalCopy(normalizedHash)
+        val nowMs = clockMs()
+        val seq = historyRepository.allocateNextSeq(localDeviceId)
+        val item = ClipItem(
+            id = UUID.randomUUID().toString(),
+            originDeviceId = localDeviceId,
+            seq = seq,
+            contentType = ContentType.IMAGE,
+            text = "",
+            contentHash = normalizedHash,
+            createdAtMs = nowMs,
+            isPinned = false,
+            isDeleted = false,
+            deletedAtMs = null,
+            updatedAtMs = nowMs,
+            mediaId = mediaId,
+            mimeType = normalizedMime,
+            byteSize = byteSize,
+            width = maxOf(0, width),
+            height = maxOf(0, height)
+        )
+
+        val upsert = historyRepository.upsertItem(item)
+        if (upsert.inserted || upsert.deduplicated) {
+            onHistoryChanged()
+        }
+        if (upsert.skippedByWatermark) {
+            return
+        }
+
+        // Preserve original mediaId when dedup matched the top row; still push with our stored blob metadata.
+        val pushItem = upsert.item?.takeIf { it.mediaId != null } ?: item
+        onMediaUploadRequested(pushItem) { uploaded ->
+            if (!uploaded || isDetached) {
+                if (!uploaded) {
+                    log.warn("Skipping WS clip_push for image '${pushItem.id}' because HTTP upload failed.")
+                }
+                return@onMediaUploadRequested
+            }
+            val pushJson = SyncProtocol.encode(
+                SyncMessage.ClipPush(
+                    id = item.id,
+                    seq = item.seq,
+                    originDeviceId = item.originDeviceId,
+                    contentType = ContentType.IMAGE.wireName,
+                    persistInHistory = true,
+                    text = "",
+                    contentHash = item.contentHash,
+                    createdAtMs = item.createdAtMs,
+                    mediaId = pushItem.mediaId,
+                    mimeType = pushItem.mimeType,
+                    byteSize = pushItem.byteSize,
+                    width = pushItem.width,
+                    height = pushItem.height
+                )
+            )
+            sendIfAuthenticated(pushJson)
+        }
+    }
+
+    /**
      * Pins or unpins a history item locally and sends `item_pin` when connected.
      * Records the metadata cursor only if `sender(json)` returns `true`.
      */
@@ -578,6 +679,11 @@ class AndroidSyncCoordinator(
             return
         }
 
+        if (contentType == ContentType.IMAGE) {
+            handleImageClipPush(msg, sender)
+            return
+        }
+
         val normalized = TextClassifier.normalizeNewlines(msg.text)
         if (normalized.toByteArray(Charsets.UTF_8).size > TextClassifier.MAX_BYTES) {
             throw ProtocolViolationException(
@@ -654,6 +760,91 @@ class AndroidSyncCoordinator(
         safeSend(sender, ackJson)
     }
 
+    private fun handleImageClipPush(msg: SyncMessage.ClipPush, sender: (String) -> Boolean) {
+        val seq = msg.seq
+        if (seq == null || seq <= 0L) {
+            throw ProtocolViolationException(
+                ProtocolConstants.CLOSE_MALFORMED,
+                "Persisted image clip_push requires a positive seq."
+            )
+        }
+        val mediaId = msg.mediaId?.trim().orEmpty()
+        if (!LocalMediaStore.validateMediaId(mediaId)) {
+            throw ProtocolViolationException(
+                ProtocolConstants.CLOSE_MALFORMED,
+                "Image clip_push requires a valid media_id."
+            )
+        }
+        val mimeType = LocalMediaStore.normalizeMimeType(msg.mimeType) ?: "image/png"
+        if (msg.byteSize < 0L || msg.byteSize > LocalMediaStore.MAX_IMAGE_BYTES) {
+            throw ProtocolViolationException(
+                ProtocolConstants.CLOSE_OVERSIZED,
+                "Image clip_push byte_size exceeded ${LocalMediaStore.MAX_IMAGE_BYTES} bytes."
+            )
+        }
+
+        val item = ClipItem(
+            id = msg.id,
+            originDeviceId = msg.originDeviceId,
+            seq = seq,
+            contentType = ContentType.IMAGE,
+            text = "",
+            contentHash = msg.contentHash.lowercase(),
+            createdAtMs = msg.createdAtMs,
+            isPinned = false,
+            isDeleted = false,
+            deletedAtMs = null,
+            updatedAtMs = msg.createdAtMs,
+            mediaId = mediaId,
+            mimeType = mimeType,
+            byteSize = msg.byteSize,
+            width = maxOf(0, msg.width),
+            height = maxOf(0, msg.height)
+        )
+
+        val prevAckedSeq = historyRepository.getLastAckedSeq(msg.originDeviceId)
+        val seenInRecentRing = wasRecentlySeen(msg.id, msg.originDeviceId, seq)
+        val result = historyRepository.upsertItem(item)
+        val matchesExistingRow =
+            result.deduplicated &&
+                result.item != null &&
+                (result.item.id == item.id ||
+                    (result.item.originDeviceId == item.originDeviceId && result.item.seq == item.seq))
+        val isExactReplay =
+            matchesExistingRow ||
+                seenInRecentRing ||
+                (result.deduplicated && seq <= prevAckedSeq)
+
+        if (!isDetached && (result.inserted || (result.deduplicated && !isExactReplay))) {
+            onHistoryChanged()
+        }
+
+        val sendAckNow = {
+            historyRepository.advanceAckedSeq(msg.originDeviceId, seq)
+            recordRecentlySeen(msg.id, msg.originDeviceId, seq)
+            val ackJson = SyncProtocol.encode(
+                SyncMessage.Ack(
+                    id = item.id,
+                    originDeviceId = item.originDeviceId,
+                    seq = item.seq
+                )
+            )
+            safeSend(sender, ackJson)
+            Unit
+        }
+
+        if (isExactReplay || result.skippedByWatermark) {
+            if (!isDetached && !result.skippedByWatermark) {
+                onHistoryBatchImageReceived(item)
+            }
+            sendAckNow()
+            return
+        }
+
+        val shouldWriteClipboard = !isDetached && !isPaused
+        onRemoteImageReceived(item, shouldWriteClipboard, sendAckNow)
+    }
+
     private fun handleAck(msg: SyncMessage.Ack) {
         if (msg.seq < 0L) {
             throw ProtocolViolationException(ProtocolConstants.CLOSE_MALFORMED, "ack seq must be non-negative.")
@@ -682,6 +873,52 @@ class AndroidSyncCoordinator(
             val contentType = ContentType.fromWireName(entry.contentType) ?: continue
             if (contentType == ContentType.OTP) {
                 // OTPs must never be persisted even if mistakenly sent in a history_batch.
+                continue
+            }
+
+            if (contentType == ContentType.IMAGE) {
+                val mediaId = entry.mediaId?.trim().orEmpty()
+                if (!LocalMediaStore.validateMediaId(mediaId)) {
+                    throw ProtocolViolationException(
+                        ProtocolConstants.CLOSE_MALFORMED,
+                        "history_batch image item requires a valid media_id."
+                    )
+                }
+                if (entry.byteSize < 0L || entry.byteSize > LocalMediaStore.MAX_IMAGE_BYTES) {
+                    throw ProtocolViolationException(
+                        ProtocolConstants.CLOSE_OVERSIZED,
+                        "history_batch image item byte_size exceeded ${LocalMediaStore.MAX_IMAGE_BYTES} bytes."
+                    )
+                }
+                val item = ClipItem(
+                    id = entry.id,
+                    originDeviceId = entry.originDeviceId,
+                    seq = entry.seq,
+                    contentType = ContentType.IMAGE,
+                    text = "",
+                    contentHash = entry.contentHash.lowercase(),
+                    createdAtMs = entry.createdAtMs,
+                    isPinned = entry.isPinned,
+                    isDeleted = false,
+                    deletedAtMs = null,
+                    updatedAtMs = entry.createdAtMs,
+                    mediaId = mediaId,
+                    mimeType = LocalMediaStore.normalizeMimeType(entry.mimeType) ?: "image/png",
+                    byteSize = entry.byteSize,
+                    width = maxOf(0, entry.width),
+                    height = maxOf(0, entry.height)
+                )
+                val result = historyRepository.upsertItem(item)
+                if (result.inserted || result.deduplicated) {
+                    anyChanged = true
+                }
+                if (!isDetached && !result.skippedByWatermark) {
+                    onHistoryBatchImageReceived(item)
+                }
+                val current = highestByOrigin[entry.originDeviceId]
+                if (current == null || entry.seq > current.second) {
+                    highestByOrigin[entry.originDeviceId] = entry.id to entry.seq
+                }
                 continue
             }
 
@@ -874,7 +1111,12 @@ class AndroidSyncCoordinator(
                 text = item.text,
                 contentHash = item.contentHash,
                 createdAtMs = item.createdAtMs,
-                isPinned = item.isPinned
+                isPinned = item.isPinned,
+                mediaId = item.mediaId,
+                mimeType = item.mimeType,
+                byteSize = item.byteSize,
+                width = item.width,
+                height = item.height
             )
             val singleBatchBytes = SyncProtocol.encode(SyncMessage.HistoryBatch(listOf(wire)))
                 .toByteArray(Charsets.UTF_8).size
@@ -1062,6 +1304,7 @@ class AndroidSyncCoordinator(
         const val DETAIL_LAPTOP_UNREACHABLE = "Laptop unreachable"
         const val DETAIL_PAUSED = "Paused"
         const val NOTICE_TOO_LARGE_TEXT = "Skipped >512 KB copy"
+        const val NOTICE_TOO_LARGE_IMAGE = "Skipped >15 MB image"
 
         const val MAX_BATCH_ITEMS = 50
         const val MAX_BATCH_BYTES = 768 * 1024

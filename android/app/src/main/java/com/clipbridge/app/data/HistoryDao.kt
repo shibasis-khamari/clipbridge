@@ -114,6 +114,7 @@ interface HistoryDao {
               :filterCode = 0
               OR (:filterCode = 1 AND content_type = 'url')
               OR (:filterCode = 2 AND is_pinned = 1)
+              OR (:filterCode = 3 AND content_type = 'image')
           )
           AND (:query = '' OR INSTR(LOWER(text), LOWER(:query)) > 0)
         ORDER BY created_at_ms DESC, updated_at_ms DESC, rowid DESC
@@ -130,6 +131,7 @@ interface HistoryDao {
               :filterCode = 0
               OR (:filterCode = 1 AND content_type = 'url')
               OR (:filterCode = 2 AND is_pinned = 1)
+              OR (:filterCode = 3 AND content_type = 'image')
           )
           AND (:query = '' OR INSTR(LOWER(text), LOWER(:query)) > 0)
         ORDER BY created_at_ms DESC, updated_at_ms DESC, rowid DESC
@@ -137,6 +139,36 @@ interface HistoryDao {
         """
     )
     fun observeItems(query: String, filterCode: Int, limit: Int): Flow<List<ItemEntity>>
+
+    @Query(
+        """
+        SELECT DISTINCT media_id FROM items
+        WHERE is_deleted = 0
+          AND is_pinned = 1
+          AND media_id IS NOT NULL
+          AND media_id != ''
+        """
+    )
+    fun getPinnedMediaIds(): List<String>
+
+    @Query(
+        """
+        SELECT DISTINCT media_id FROM items
+        WHERE is_deleted = 0
+          AND media_id IS NOT NULL
+          AND media_id != ''
+        """
+    )
+    fun getReferencedMediaIds(): List<String>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM items
+        WHERE is_deleted = 0
+          AND media_id = :mediaId
+        """
+    )
+    fun countActiveReferencesToMedia(mediaId: String): Int
 
     @Query(
         """

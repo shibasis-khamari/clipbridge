@@ -50,6 +50,15 @@ class MainActivity : ComponentActivity() {
             viewModel.refreshChecklist()
         }
 
+    private val mediaImagesPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            viewModel.refreshChecklist()
+            if (granted) {
+                viewModel.setAutoSendScreenshots(true)
+            }
+            viewModel.ensureServiceStarted()
+        }
+
     private val settingsActivityLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             viewModel.refreshChecklist()
@@ -107,6 +116,7 @@ class MainActivity : ComponentActivity() {
                         onShizukuAction = { handleShizukuAction() },
                         onRequestBatteryOptimization = { requestBatteryOptimizationExemption() },
                         onRequestNotifications = { requestNotificationPermission() },
+                        onRequestMediaImages = { requestMediaImagesPermission() },
                         onContinueToHistory = { viewModel.continueToHistory() },
                         canNavigateBack = uiState.checklist.isPaired && uiState.checklist.onboardingDone,
                         onBack = { viewModel.handleBackPress() }
@@ -133,7 +143,16 @@ class MainActivity : ComponentActivity() {
                         onOpenOnboarding = { viewModel.openOnboarding() },
                         onOpenQrScanner = { viewModel.openQrScanner(AppScreen.HISTORY) },
                         onReconnectNow = { viewModel.reconnectNow() },
-                        onLoadDiagnostics = { viewModel.loadDiagnostics() }
+                        onLoadDiagnostics = { viewModel.loadDiagnostics() },
+                        onToggleAutoSendScreenshots = { enabled ->
+                            if (enabled && !uiState.mediaImagesPermissionGranted) {
+                                viewModel.setAutoSendScreenshots(true)
+                                requestMediaImagesPermission()
+                            } else {
+                                viewModel.setAutoSendScreenshots(enabled)
+                            }
+                        },
+                        resolveMediaFile = { mediaId -> viewModel.resolveMediaFile(mediaId) }
                     )
                 }
             }
@@ -214,6 +233,34 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             val settingsIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            try {
+                settingsActivityLauncher.launch(settingsIntent)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun requestMediaImagesPermission() {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_MEDIA_IMAGES
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (granted) {
+            val settingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:$packageName"))
+            try {
+                settingsActivityLauncher.launch(settingsIntent)
+            } catch (_: Exception) {
+            }
+            return
+        }
+
+        try {
+            mediaImagesPermissionLauncher.launch(Manifest.permission.READ_MEDIA_IMAGES)
+        } catch (_: Exception) {
+            val settingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:$packageName"))
             try {
                 settingsActivityLauncher.launch(settingsIntent)
             } catch (_: Exception) {

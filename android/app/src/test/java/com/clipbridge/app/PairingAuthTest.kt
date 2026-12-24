@@ -138,4 +138,20 @@ class PairingAuthTest {
             assertNull("Expected null for: $json", PairingAuth.tryParsePairingPayload(json))
         }
     }
+
+    @Test
+    fun httpMediaHmacComputesAndVerifiesWithSkewAndMethodNormalization() {
+        val secret = PairingAuth.generateSecretBase64()
+        val deviceId = "phone-uuid-123"
+        val path = "/media/550e8400-e29b-41d4-a716-446655440000"
+        val ts = 1_735_000_000_000L
+
+        val putSig = PairingAuth.computeHttpHmacHex(secret, deviceId, "put", path, ts)
+        assertEquals(putSig, PairingAuth.computeHttpHmacHex(secret, deviceId, "PUT", path, ts))
+        assertTrue(PairingAuth.verifyHttpHmacConstantTime(secret, deviceId, "PUT", path, ts, putSig, nowMs = ts + 1_000L))
+        assertFalse(PairingAuth.verifyHttpHmacConstantTime(secret, deviceId, "GET", path, ts, putSig, nowMs = ts))
+        assertFalse(PairingAuth.verifyHttpHmacConstantTime(secret, deviceId, "PUT", "/media/other", ts, putSig, nowMs = ts))
+        assertFalse(PairingAuth.verifyHttpHmacConstantTime(secret, deviceId, "PUT", path, ts, putSig, nowMs = ts + 300_001L))
+        assertFalse(PairingAuth.verifyHttpHmacConstantTime(secret, deviceId, "PUT", path, ts, putSig.uppercase(), nowMs = ts))
+    }
 }

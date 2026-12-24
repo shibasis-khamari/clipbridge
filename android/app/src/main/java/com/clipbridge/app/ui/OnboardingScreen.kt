@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Security
@@ -66,6 +67,7 @@ fun OnboardingScreen(
     onShizukuAction: () -> Unit,
     onRequestBatteryOptimization: () -> Unit,
     onRequestNotifications: () -> Unit,
+    onRequestMediaImages: () -> Unit = {},
     onContinueToHistory: () -> Unit,
     canNavigateBack: Boolean,
     onBack: () -> Unit
@@ -292,6 +294,18 @@ fun OnboardingScreen(
                 statusKind = if (checklist.notificationsGranted) StepStatusKind.DONE else StepStatusKind.PENDING,
                 primaryActionLabel = if (checklist.notificationsGranted) "Notification Settings" else "Allow Notifications",
                 onPrimaryAction = onRequestNotifications
+            )
+
+            // Step 6: Photos / Screenshots (optional)
+            ChecklistStepCard(
+                stepNumber = 6,
+                title = "Photos / Screenshots (optional)",
+                statusText = if (checklist.mediaImagesPermissionGranted) "Allowed — auto-send active" else "Optional — not granted",
+                hint = "Allows ClipBridge to automatically send new screenshots to your Windows laptop.",
+                leadingIcon = Icons.Default.PhotoLibrary,
+                statusKind = if (checklist.mediaImagesPermissionGranted) StepStatusKind.DONE else StepStatusKind.PENDING,
+                primaryActionLabel = if (checklist.mediaImagesPermissionGranted) "Photo Settings" else "Allow Photos",
+                onPrimaryAction = onRequestMediaImages
             )
 
             Spacer(modifier = Modifier.height(8.dp))
