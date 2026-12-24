@@ -5,12 +5,14 @@ namespace ClipBridge.Core;
 /// </summary>
 public sealed class EchoSuppressor
 {
+    private const int MaxRecentEntries = 64;
+
     private readonly Func<long> _clockMs;
     private readonly long _suppressWindowMs;
     private readonly Lock _gate = new();
+    private readonly Dictionary<string, long> _recentRemoteHashes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _recentLocalHashes = new(StringComparer.Ordinal);
 
-    private string? _lastRemoteHash;
-    private long _suppressUntilMs;
     private string? _lastLocalHash;
 
     public EchoSuppressor(Func<long> clockMs, long suppressWindowMs = 2000)
@@ -32,10 +34,11 @@ public sealed class EchoSuppressor
 
         lock (_gate)
         {
-            _lastRemoteHash = hash;
-            _suppressUntilMs = _clockMs() + _suppressWindowMs;
+            var nowMs = _clockMs();
+            RecordBoundedLocked(_recentRemoteHashes, hash, nowMs, ComputeExpiryMs(nowMs));
             // Remote write overwrote the OS clipboard, so the prior local hash is no longer current.
             _lastLocalHash = null;
+            _recentLocalHashes.Clear();
         }
     }
 
@@ -48,11 +51,10 @@ public sealed class EchoSuppressor
 
         lock (_gate)
         {
+            var nowMs = _clockMs();
             _lastLocalHash = hash;
-            if (!string.Equals(_lastRemoteHash, hash, StringComparison.Ordinal))
-            {
-                _lastRemoteHash = null;
-            }
+            RecordBoundedLocked(_recentLocalHashes, hash, nowMs, ComputeExpiryMs(nowMs));
+            ClearOtherEntriesLocked(_recentRemoteHashes, keepHash: hash);
         }
     }
 
@@ -66,23 +68,105 @@ public sealed class EchoSuppressor
         lock (_gate)
         {
             var nowMs = _clockMs();
-            if (_lastRemoteHash is not null)
+            if (ContainsActiveHashLocked(_recentRemoteHashes, hash, nowMs))
             {
-                if (nowMs <= _suppressUntilMs)
-                {
-                    if (string.Equals(_lastRemoteHash, hash, StringComparison.Ordinal))
-                    {
-                        return true;
-                    }
-                }
-                else
-                {
-                    _lastRemoteHash = null;
-                }
+                return true;
+            }
+
+            if (ContainsActiveHashLocked(_recentLocalHashes, hash, nowMs))
+            {
+                return true;
             }
 
             return _lastLocalHash is not null &&
                    string.Equals(_lastLocalHash, hash, StringComparison.Ordinal);
+        }
+    }
+
+    private long ComputeExpiryMs(long nowMs) =>
+        nowMs > long.MaxValue - _suppressWindowMs
+            ? long.MaxValue
+            : nowMs + _suppressWindowMs;
+
+    private static void RecordBoundedLocked(
+        Dictionary<string, long> map,
+        string hash,
+        long nowMs,
+        long expiresAtMs)
+    {
+        PruneExpiredLocked(map, nowMs);
+
+        if (!map.ContainsKey(hash) && map.Count >= MaxRecentEntries)
+        {
+            string? oldestKey = null;
+            var oldestExpiry = long.MaxValue;
+            foreach (var (key, expiry) in map)
+            {
+                if (expiry <= oldestExpiry)
+                {
+                    oldestExpiry = expiry;
+                    oldestKey = key;
+                }
+            }
+
+            if (oldestKey is not null)
+            {
+                map.Remove(oldestKey);
+            }
+        }
+
+        map[hash] = map.TryGetValue(hash, out var existing)
+            ? Math.Max(existing, expiresAtMs)
+            : expiresAtMs;
+    }
+
+    private static bool ContainsActiveHashLocked(Dictionary<string, long> map, string hash, long nowMs)
+    {
+        PruneExpiredLocked(map, nowMs);
+        return map.TryGetValue(hash, out var expiresAtMs) && nowMs <= expiresAtMs;
+    }
+
+    private static void PruneExpiredLocked(Dictionary<string, long> map, long nowMs)
+    {
+        if (map.Count == 0)
+        {
+            return;
+        }
+
+        List<string>? expired = null;
+        foreach (var (key, expiresAtMs) in map)
+        {
+            if (nowMs > expiresAtMs)
+            {
+                expired ??= [];
+                expired.Add(key);
+            }
+        }
+
+        if (expired is not null)
+        {
+            foreach (var key in expired)
+            {
+                map.Remove(key);
+            }
+        }
+    }
+
+    private static void ClearOtherEntriesLocked(Dictionary<string, long> map, string keepHash)
+    {
+        if (map.Count == 0)
+        {
+            return;
+        }
+
+        if (map.TryGetValue(keepHash, out var keepExpiry))
+        {
+            map.Clear();
+            map[keepHash] = keepExpiry;
+        }
+        else
+        {
+            map.Clear();
         }
     }
 }

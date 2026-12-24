@@ -147,7 +147,7 @@ public sealed class SyncEngine
             return false;
         }
 
-        if (!long.TryParse(timestampHeader, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var timestampMs))
+        if (!long.TryParse(timestampHeader, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var timestampMs))
         {
             return false;
         }
@@ -588,18 +588,50 @@ public sealed class SyncEngine
             Height: Math.Max(0, height));
 
         var upsert = _historyStore.UpsertItem(item);
-        if (upsert.Inserted || upsert.Deduplicated)
-        {
-            HistoryChanged?.Invoke();
-        }
-
         if (upsert.SkippedByWatermark)
         {
             DeleteMediaIfUnreferenced(saved.MediaId);
             return;
         }
 
-        var pushJson = BuildImageClipPushJson(item);
+        var pushItem = item;
+        if (upsert.Deduplicated &&
+            upsert.Item is not null &&
+            !string.Equals(upsert.Item.MediaId, saved.MediaId, StringComparison.Ordinal))
+        {
+            if (!string.IsNullOrEmpty(upsert.Item.MediaId) &&
+                _mediaStore.TryGetPath(upsert.Item.MediaId) is not null)
+            {
+                DeleteMediaIfUnreferenced(saved.MediaId);
+                pushItem = upsert.Item;
+            }
+            else
+            {
+                _historyStore.UpdateItemMedia(
+                    upsert.Item.Id,
+                    saved.MediaId,
+                    saved.MimeType,
+                    saved.ByteSize,
+                    item.Width,
+                    item.Height,
+                    upsert.Item.UpdatedAtMs);
+                pushItem = upsert.Item with
+                {
+                    MediaId = saved.MediaId,
+                    MimeType = saved.MimeType,
+                    ByteSize = saved.ByteSize,
+                    Width = item.Width,
+                    Height = item.Height
+                };
+            }
+        }
+
+        if (upsert.Inserted || upsert.Deduplicated)
+        {
+            HistoryChanged?.Invoke();
+        }
+
+        var pushJson = BuildImageClipPushJson(pushItem);
         DispatchSend(pushJson);
     }
 

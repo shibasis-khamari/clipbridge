@@ -624,5 +624,12 @@ public sealed class WsServerIntegrationTests : IDisposable
         Assert.Single(appliedImages);
         Assert.Equal(mediaId, appliedImages[0].MediaId);
         Assert.NotNull(mediaStore.TryGetPath(mediaId));
+
+        // 8. Missing media GET -> 404 Not Found
+        var missingPath = $"/media/{Guid.NewGuid()}";
+        using var missingReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}{missingPath}");
+        AttachAuth(missingReq, "GET", missingPath, _nowMs);
+        using var missingResp = await http.SendAsync(missingReq, cts.Token);
+        Assert.Equal(HttpStatusCode.NotFound, missingResp.StatusCode);
     }
 }

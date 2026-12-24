@@ -33,9 +33,16 @@ public static partial class TextClassifier
     public static string ComputeHash(string normalized)
     {
         ArgumentNullException.ThrowIfNull(normalized);
-        var bytes = Encoding.UTF8.GetBytes(normalized);
-        var hash = SHA256.HashData(bytes);
-        return Convert.ToHexStringLower(hash);
+        return ComputeSha256Hex(Encoding.UTF8.GetBytes(normalized));
+    }
+
+    /// <summary>
+    /// Computes the lowercase hexadecimal SHA-256 hash of raw bytes.
+    /// </summary>
+    public static string ComputeSha256Hex(byte[] bytes)
+    {
+        ArgumentNullException.ThrowIfNull(bytes);
+        return Convert.ToHexStringLower(SHA256.HashData(bytes));
     }
 
     /// <summary>

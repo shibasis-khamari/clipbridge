@@ -323,7 +323,13 @@ public partial class App : Application
                     return;
                 }
 
-                var ok = await _clipboardWatcher.WriteImageAsync(bytes).ConfigureAwait(false);
+                var ok = await _clipboardWatcher.WriteImageAsync(
+                    bytes,
+                    onBeforeClipboardWrite: pngHash =>
+                    {
+                        _echoSuppressor?.RecordRemoteWrite(item.ContentHash);
+                        _echoSuppressor?.RecordRemoteWrite(pngHash);
+                    }).ConfigureAwait(false);
                 if (!ok)
                 {
                     _log?.Warn($"Failed to apply remote image '{item.MediaId}' to Windows clipboard.");
@@ -440,7 +446,9 @@ public partial class App : Application
 
             var mime = item.MimeType ?? _mediaStore.TryGetMimeType(item.MediaId) ?? "image/png";
             _syncEngine?.HandleLocalClipboardImage(bytes, mime, item.Width, item.Height, forcePushFromHistory: true);
-            _ = _clipboardWatcher?.WriteImageAsync(bytes);
+            _ = _clipboardWatcher?.WriteImageAsync(
+                bytes,
+                onBeforeClipboardWrite: pngHash => _echoSuppressor?.RecordLocalCopy(pngHash));
         }
         catch (Exception ex)
         {

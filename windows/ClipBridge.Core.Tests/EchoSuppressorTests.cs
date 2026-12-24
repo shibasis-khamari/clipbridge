@@ -61,4 +61,74 @@ public sealed class EchoSuppressorTests
         Assert.False(suppressor.ShouldIgnoreLocalChange(hashB));
         Assert.False(suppressor.ShouldIgnoreLocalChange(hashA));
     }
+
+    [Fact]
+    public void RemoteWrite_MultipleHashesWithinWindow_SuppressBothWithoutOverwriting_WhileThirdHashPasses()
+    {
+        long nowMs = 200_000;
+        var suppressor = new EchoSuppressor(() => nowMs, suppressWindowMs: 2000);
+        var jpegHash = TextClassifier.ComputeSha256Hex("jpeg-bytes"u8.ToArray());
+        var pngHash = TextClassifier.ComputeSha256Hex("png-bytes"u8.ToArray());
+        var otherHash = TextClassifier.ComputeSha256Hex("other-image-bytes"u8.ToArray());
+
+        suppressor.RecordRemoteWrite(jpegHash);
+        suppressor.RecordRemoteWrite(pngHash);
+
+        Assert.True(suppressor.ShouldIgnoreLocalChange(pngHash));
+        Assert.True(suppressor.ShouldIgnoreLocalChange(jpegHash));
+        Assert.False(suppressor.ShouldIgnoreLocalChange(otherHash));
+
+        nowMs += 1999;
+        Assert.True(suppressor.ShouldIgnoreLocalChange(pngHash));
+        Assert.True(suppressor.ShouldIgnoreLocalChange(jpegHash));
+        Assert.False(suppressor.ShouldIgnoreLocalChange(otherHash));
+
+        nowMs += 2; // +2001 ms total
+        Assert.False(suppressor.ShouldIgnoreLocalChange(pngHash));
+        Assert.False(suppressor.ShouldIgnoreLocalChange(jpegHash));
+    }
+
+    [Fact]
+    public void RecordLocalCopy_MultipleHashesWithinWindow_SuppressBoth_AndRemoteWriteClearsLocalCopies()
+    {
+        long nowMs = 300_000;
+        var suppressor = new EchoSuppressor(() => nowMs, suppressWindowMs: 2000);
+        var jpegHash = TextClassifier.ComputeSha256Hex("history-jpeg"u8.ToArray());
+        var pngHash = TextClassifier.ComputeSha256Hex("converted-png"u8.ToArray());
+        var thirdHash = TextClassifier.ComputeSha256Hex("different-image"u8.ToArray());
+
+        suppressor.RecordLocalCopy(jpegHash);
+        suppressor.RecordLocalCopy(pngHash);
+
+        Assert.True(suppressor.ShouldIgnoreLocalChange(jpegHash));
+        Assert.True(suppressor.ShouldIgnoreLocalChange(pngHash));
+        Assert.False(suppressor.ShouldIgnoreLocalChange(thirdHash));
+
+        // Remote write overwrites OS clipboard, clearing prior local-copy suppression immediately.
+        suppressor.RecordRemoteWrite(thirdHash);
+        Assert.False(suppressor.ShouldIgnoreLocalChange(jpegHash));
+        Assert.False(suppressor.ShouldIgnoreLocalChange(pngHash));
+        Assert.True(suppressor.ShouldIgnoreLocalChange(thirdHash));
+    }
+
+    [Fact]
+    public void RecordRemoteWrite_BoundedMapEvictsOldestEntriesBeyondCapacity()
+    {
+        long nowMs = 400_000;
+        var suppressor = new EchoSuppressor(() => nowMs, suppressWindowMs: 2000);
+        var hashes = Enumerable.Range(0, 80)
+            .Select(i => TextClassifier.ComputeHash($"hash-{i}"))
+            .ToArray();
+
+        for (var i = 0; i < hashes.Length; i++)
+        {
+            suppressor.RecordRemoteWrite(hashes[i]);
+            nowMs += 1;
+        }
+
+        // Oldest entries beyond capacity (64) were evicted; latest 64 remain suppressed.
+        Assert.False(suppressor.ShouldIgnoreLocalChange(hashes[0]));
+        Assert.True(suppressor.ShouldIgnoreLocalChange(hashes[^1]));
+        Assert.True(suppressor.ShouldIgnoreLocalChange(hashes[^2]));
+    }
 }

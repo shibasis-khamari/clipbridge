@@ -1043,4 +1043,168 @@ public sealed class SyncEngineTests : IDisposable
         Assert.DoesNotContain(first.Id, pins2);
         Assert.Contains(second.Id, pins2);
     }
+
+    [Fact]
+    public void HandleLocalClipboardImage_TopItemDedup_DeletesStagedDuplicateWhenOldBlobExists()
+    {
+        var mediaStore = new LocalMediaStore(Path.Combine(_tempDir, "dedup-exists-media"));
+        var store = new HistoryStore(Path.Combine(_tempDir, "dedup-exists.db"));
+        store.Initialize();
+        using var _ = store;
+
+        var suppressor = new EchoSuppressor(() => _nowMs, suppressWindowMs: 2000);
+        var engine = new SyncEngine(LaptopId, _secretBase64, store, suppressor, () => _nowMs, mediaStore: mediaStore);
+
+        var outbound = new List<string>();
+        engine.SetActiveSender(msg =>
+        {
+            outbound.Add(msg);
+            return Task.CompletedTask;
+        });
+
+        var imageBytes = Encoding.UTF8.GetBytes("synthetic-jpeg-payload-for-dedup");
+        engine.HandleLocalClipboardImage(imageBytes, "image/jpeg", 800, 600);
+
+        Assert.Single(outbound);
+        string firstItemId;
+        long firstSeq;
+        string oldMediaId;
+        using (var firstDoc = Parse(outbound[0]))
+        {
+            var root = firstDoc.RootElement;
+            firstItemId = root.GetProperty("id").GetString()!;
+            firstSeq = root.GetProperty("seq").GetInt64();
+            oldMediaId = root.GetProperty("media_id").GetString()!;
+        }
+
+        Assert.NotNull(mediaStore.TryGetPath(oldMediaId));
+        Assert.Single(Directory.GetFiles(mediaStore.RootDirectory));
+
+        // Re-push the same image (e.g. from Windows History): top-item dedup must delete the newly staged duplicate
+        // and emit clip_push referencing the existing item's id, seq, and media_id.
+        _nowMs += 500;
+        engine.HandleLocalClipboardImage(imageBytes, "image/jpeg", 800, 600, forcePushFromHistory: true);
+
+        Assert.Equal(2, outbound.Count);
+        using (var secondDoc = Parse(outbound[1]))
+        {
+            var root = secondDoc.RootElement;
+            Assert.Equal(firstItemId, root.GetProperty("id").GetString());
+            Assert.Equal(firstSeq, root.GetProperty("seq").GetInt64());
+            Assert.Equal(oldMediaId, root.GetProperty("media_id").GetString());
+            Assert.Equal("image/jpeg", root.GetProperty("mime_type").GetString());
+            Assert.Equal(imageBytes.LongLength, root.GetProperty("byte_size").GetInt64());
+            Assert.Equal(800, root.GetProperty("width").GetInt32());
+            Assert.Equal(600, root.GetProperty("height").GetInt32());
+        }
+
+        var stored = store.Search(string.Empty, HistoryFilter.Images);
+        Assert.Single(stored);
+        Assert.Equal(firstItemId, stored[0].Id);
+        Assert.Equal(oldMediaId, stored[0].MediaId);
+        Assert.Single(Directory.GetFiles(mediaStore.RootDirectory));
+        Assert.NotNull(mediaStore.TryGetPath(oldMediaId));
+    }
+
+    [Fact]
+    public void HandleLocalClipboardImage_TopItemDedup_RetainsNewBlobAndUpdatesDbWhenOldBlobPruned()
+    {
+        var mediaStore = new LocalMediaStore(Path.Combine(_tempDir, "dedup-pruned-media"));
+        var store = new HistoryStore(Path.Combine(_tempDir, "dedup-pruned.db"));
+        store.Initialize();
+        using var _ = store;
+
+        var suppressor = new EchoSuppressor(() => _nowMs, suppressWindowMs: 2000);
+        var engine = new SyncEngine(LaptopId, _secretBase64, store, suppressor, () => _nowMs, mediaStore: mediaStore);
+
+        var outbound = new List<string>();
+        engine.SetActiveSender(msg =>
+        {
+            outbound.Add(msg);
+            return Task.CompletedTask;
+        });
+
+        var imageBytes = Encoding.UTF8.GetBytes("synthetic-image-pruned-earlier");
+        engine.HandleLocalClipboardImage(imageBytes, "image/jpeg", 800, 600);
+
+        Assert.Single(outbound);
+        string firstItemId;
+        long firstSeq;
+        string oldMediaId;
+        using (var firstDoc = Parse(outbound[0]))
+        {
+            var root = firstDoc.RootElement;
+            firstItemId = root.GetProperty("id").GetString()!;
+            firstSeq = root.GetProperty("seq").GetInt64();
+            oldMediaId = root.GetProperty("media_id").GetString()!;
+        }
+
+        // Simulate cache pruning removing the blob from disk while the DB row persists,
+        // and a subsequent session (or remote clipboard overwrite) clearing in-memory EchoSuppressor.
+        Assert.True(mediaStore.Delete(oldMediaId));
+        Assert.Null(mediaStore.TryGetPath(oldMediaId));
+        Assert.Empty(Directory.GetFiles(mediaStore.RootDirectory));
+
+        _nowMs += 3000;
+        var restartedEngine = new SyncEngine(
+            LaptopId,
+            _secretBase64,
+            store,
+            new EchoSuppressor(() => _nowMs, suppressWindowMs: 2000),
+            () => _nowMs,
+            mediaStore: mediaStore);
+        restartedEngine.SetActiveSender(msg =>
+        {
+            outbound.Add(msg);
+            return Task.CompletedTask;
+        });
+
+        // Copying the same image again triggers top-item dedup with missing old blob:
+        // must keep newMediaId on disk, update DB row, and emit clip_push with newMediaId and updated metadata.
+        restartedEngine.HandleLocalClipboardImage(imageBytes, "image/png", 1024, 768);
+
+        Assert.Equal(2, outbound.Count);
+        string newMediaId;
+        using (var secondDoc = Parse(outbound[1]))
+        {
+            var root = secondDoc.RootElement;
+            newMediaId = root.GetProperty("media_id").GetString()!;
+            Assert.NotEqual(oldMediaId, newMediaId);
+            Assert.Equal(firstItemId, root.GetProperty("id").GetString());
+            Assert.Equal(firstSeq, root.GetProperty("seq").GetInt64());
+            Assert.Equal("image/png", root.GetProperty("mime_type").GetString());
+            Assert.Equal(imageBytes.LongLength, root.GetProperty("byte_size").GetInt64());
+            Assert.Equal(1024, root.GetProperty("width").GetInt32());
+            Assert.Equal(768, root.GetProperty("height").GetInt32());
+        }
+
+        var stored = store.Search(string.Empty, HistoryFilter.Images);
+        Assert.Single(stored);
+        Assert.Equal(firstItemId, stored[0].Id);
+        Assert.Equal(newMediaId, stored[0].MediaId);
+        Assert.Equal("image/png", stored[0].MimeType);
+        Assert.Equal(imageBytes.LongLength, stored[0].ByteSize);
+        Assert.Equal(1024, stored[0].Width);
+        Assert.Equal(768, stored[0].Height);
+        Assert.Equal(_nowMs, stored[0].UpdatedAtMs);
+        Assert.NotNull(mediaStore.TryGetPath(newMediaId));
+        Assert.Single(Directory.GetFiles(mediaStore.RootDirectory));
+    }
+
+    [Fact]
+    public void VerifyHttpRequestAuth_RejectsLeadingOrTrailingWhitespaceAndSigns()
+    {
+        var (engine, store, _, _) = CreateHarness("http-auth.db");
+        using var _ = store;
+
+        const string method = "GET";
+        const string path = "/media/11111111-2222-3333-4444-555555555555";
+        var proof = PairingAuth.ComputeHttpHmacHex(_secretBase64, PhoneId, method, path, _nowMs);
+
+        Assert.True(engine.VerifyHttpRequestAuth(PhoneId, method, path, _nowMs.ToString(System.Globalization.CultureInfo.InvariantCulture), proof));
+        Assert.False(engine.VerifyHttpRequestAuth(PhoneId, method, path, $"+{_nowMs}", proof));
+        Assert.False(engine.VerifyHttpRequestAuth(PhoneId, method, path, $"-{_nowMs}", proof));
+        Assert.False(engine.VerifyHttpRequestAuth(PhoneId, method, path, $" {_nowMs}", proof));
+        Assert.False(engine.VerifyHttpRequestAuth(PhoneId, method, path, $"{_nowMs} ", proof));
+    }
 }

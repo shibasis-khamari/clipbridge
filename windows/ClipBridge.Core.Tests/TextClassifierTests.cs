@@ -49,6 +49,13 @@ public sealed class TextClassifierTests
     }
 
     [Fact]
+    public void ComputeSha256Hex_MatchesTextComputeHashForUtf8Bytes()
+    {
+        var bytes = "hello\nworld"u8.ToArray();
+        Assert.Equal(TextClassifier.ComputeHash("hello\nworld"), TextClassifier.ComputeSha256Hex(bytes));
+    }
+
+    [Fact]
     public void Classify_MatchesAllContentVectors()
     {
         foreach (var entry in Vectors.RootElement.GetProperty("classify_content").EnumerateArray())

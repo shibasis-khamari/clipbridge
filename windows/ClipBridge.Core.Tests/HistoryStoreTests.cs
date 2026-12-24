@@ -507,4 +507,64 @@ public sealed class HistoryStoreTests : IDisposable
         Assert.Equal(2, store.GetReferencedMediaIds().Count);
         Assert.Equal(mediaId, store.GetMediaId("img-1"));
     }
+
+    [Fact]
+    public void UpdateItemMedia_UpdatesMediaColumns_AndReturnsFalseForMissingItem()
+    {
+        var dbPath = CreateDbPath("update-media.db");
+        using var store = new HistoryStore(dbPath);
+        store.Initialize();
+
+        var oldMediaId = Guid.NewGuid().ToString();
+        var newMediaId = Guid.NewGuid().ToString();
+        var item = new ClipItem(
+            Id: "img-update-1",
+            OriginDeviceId: "laptop-1",
+            Seq: 1,
+            ContentType: ContentType.Image,
+            Text: string.Empty,
+            ContentHash: new string('c', 64),
+            CreatedAtMs: 1000,
+            IsPinned: true,
+            IsDeleted: false,
+            DeletedAtMs: null,
+            UpdatedAtMs: 1000,
+            MediaId: oldMediaId,
+            MimeType: "image/jpeg",
+            ByteSize: 1024,
+            Width: 640,
+            Height: 480);
+
+        Assert.True(store.UpsertItem(item).Inserted);
+
+        Assert.True(store.UpdateItemMedia(
+            id: "img-update-1",
+            mediaId: newMediaId,
+            mimeType: "image/png",
+            byteSize: 2048,
+            width: 1280,
+            height: 960,
+            updatedAtMs: 2500));
+
+        var latest = store.GetLatestItem();
+        Assert.NotNull(latest);
+        Assert.Equal("img-update-1", latest!.Id);
+        Assert.Equal(newMediaId, latest.MediaId);
+        Assert.Equal("image/png", latest.MimeType);
+        Assert.Equal(2048, latest.ByteSize);
+        Assert.Equal(1280, latest.Width);
+        Assert.Equal(960, latest.Height);
+        Assert.Equal(2500, latest.UpdatedAtMs);
+        Assert.True(latest.IsPinned);
+        Assert.Equal(newMediaId, store.GetMediaId("img-update-1"));
+
+        Assert.False(store.UpdateItemMedia(
+            id: "missing-id",
+            mediaId: newMediaId,
+            mimeType: "image/png",
+            byteSize: 100,
+            width: 10,
+            height: 10,
+            updatedAtMs: 3000));
+    }
 }

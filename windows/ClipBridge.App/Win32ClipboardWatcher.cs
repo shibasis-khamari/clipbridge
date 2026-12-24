@@ -42,7 +42,11 @@ public sealed class Win32ClipboardWatcher : IDisposable
     private long _readGeneration;
     private bool _disposed;
 
-    private sealed record WriteRequest(string? Text, byte[]? ImageBytes, TaskCompletionSource<bool> Done);
+    private sealed record WriteRequest(
+        string? Text,
+        byte[]? ImageBytes,
+        Action<string>? OnBeforeClipboardWrite,
+        TaskCompletionSource<bool> Done);
 
     private sealed record ClipboardReadResult(
         ReadOutcome Outcome,
@@ -127,14 +131,14 @@ public sealed class Win32ClipboardWatcher : IDisposable
     public Task<bool> WriteTextAsync(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
-        return EnqueueWrite(new WriteRequest(Text: text, ImageBytes: null, Done: NewTcs()));
+        return EnqueueWrite(new WriteRequest(Text: text, ImageBytes: null, OnBeforeClipboardWrite: null, Done: NewTcs()));
     }
 
     /// <summary>
     /// Queues an image clipboard write onto the dedicated STA writer thread, writing BOTH
     /// registered <c>"PNG"</c> format and <c>CF_DIB</c> for broad app compatibility.
     /// </summary>
-    public Task<bool> WriteImageAsync(byte[] imageBytes)
+    public Task<bool> WriteImageAsync(byte[] imageBytes, Action<string>? onBeforeClipboardWrite = null)
     {
         ArgumentNullException.ThrowIfNull(imageBytes);
         if (imageBytes.Length == 0)
@@ -142,7 +146,11 @@ public sealed class Win32ClipboardWatcher : IDisposable
             return Task.FromResult(false);
         }
 
-        return EnqueueWrite(new WriteRequest(Text: null, ImageBytes: imageBytes, Done: NewTcs()));
+        return EnqueueWrite(new WriteRequest(
+            Text: null,
+            ImageBytes: imageBytes,
+            OnBeforeClipboardWrite: onBeforeClipboardWrite,
+            Done: NewTcs()));
     }
 
     /// <inheritdoc />
@@ -547,7 +555,7 @@ public sealed class Win32ClipboardWatcher : IDisposable
             foreach (var request in _writeQueue.GetConsumingEnumerable(_disposeCts.Token))
             {
                 var ok = request.ImageBytes is not null
-                    ? WriteImageWithRetries(request.ImageBytes)
+                    ? WriteImageWithRetries(request.ImageBytes, request.OnBeforeClipboardWrite)
                     : WriteTextWithRetries(request.Text ?? string.Empty);
                 request.Done.TrySetResult(ok);
             }
@@ -658,7 +666,7 @@ public sealed class Win32ClipboardWatcher : IDisposable
         return false;
     }
 
-    private bool WriteImageWithRetries(byte[] imageBytes)
+    private bool WriteImageWithRetries(byte[] imageBytes, Action<string>? onBeforeClipboardWrite)
     {
         byte[] pngBytes;
         byte[] dibBytes;
@@ -679,6 +687,8 @@ public sealed class Win32ClipboardWatcher : IDisposable
             _log?.Warn($"Failed to prepare image formats for clipboard write: {ex.Message}");
             return false;
         }
+
+        var pngHash = TextClassifier.ComputeSha256Hex(pngBytes);
 
         for (var attempt = 0; attempt <= RetryDelaysMs.Length; attempt++)
         {
@@ -717,6 +727,8 @@ public sealed class Win32ClipboardWatcher : IDisposable
                 }
                 else
                 {
+                    onBeforeClipboardWrite?.Invoke(pngHash);
+
                     if (_cfPng != 0)
                     {
                         hPng = AllocGlobalAndCopy(pngBytes);
@@ -792,12 +804,21 @@ public sealed class Win32ClipboardWatcher : IDisposable
 
         try
         {
-            copyAction(ptr);
+            try
+            {
+                copyAction(ptr);
+            }
+            finally
+            {
+                _ = GlobalUnlock(hMem);
+            }
+
             return hMem;
         }
-        finally
+        catch
         {
-            _ = GlobalUnlock(hMem);
+            _ = GlobalFree(hMem);
+            throw;
         }
     }
 

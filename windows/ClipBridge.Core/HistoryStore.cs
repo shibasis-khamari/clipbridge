@@ -223,6 +223,54 @@ public sealed class HistoryStore : IDisposable
     }
 
     /// <summary>
+    /// Updates the media metadata columns for an existing history item identified by <paramref name="id"/>.
+    /// </summary>
+    public bool UpdateItemMedia(
+        string id,
+        string mediaId,
+        string mimeType,
+        long byteSize,
+        int width,
+        int height,
+        long updatedAtMs)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        if (!LocalMediaStore.ValidateMediaId(mediaId))
+        {
+            throw new ArgumentException("Image items require a valid media_id.", nameof(mediaId));
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(mimeType);
+        ArgumentOutOfRangeException.ThrowIfNegative(byteSize);
+        ArgumentOutOfRangeException.ThrowIfNegative(width);
+        ArgumentOutOfRangeException.ThrowIfNegative(height);
+
+        return ExecuteInTransaction((conn, tx) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                UPDATE items
+                SET media_id = $mediaId,
+                    mime_type = $mimeType,
+                    byte_size = $byteSize,
+                    width = $width,
+                    height = $height,
+                    updated_at_ms = MAX(updated_at_ms, $updatedAtMs)
+                WHERE id = $id;
+                """;
+            cmd.Parameters.AddWithValue("$mediaId", mediaId);
+            cmd.Parameters.AddWithValue("$mimeType", mimeType);
+            cmd.Parameters.AddWithValue("$byteSize", byteSize);
+            cmd.Parameters.AddWithValue("$width", width);
+            cmd.Parameters.AddWithValue("$height", height);
+            cmd.Parameters.AddWithValue("$updatedAtMs", updatedAtMs);
+            cmd.Parameters.AddWithValue("$id", id);
+            return cmd.ExecuteNonQuery() > 0;
+        });
+    }
+
+    /// <summary>
     /// Updates the pinned state of a non-deleted item when <paramref name="updatedAtMs"/> is at least its current timestamp.
     /// </summary>
     public bool SetPinned(string id, bool pinned, long updatedAtMs)

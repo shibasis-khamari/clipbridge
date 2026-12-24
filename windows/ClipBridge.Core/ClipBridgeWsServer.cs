@@ -722,24 +722,36 @@ public sealed class ClipBridgeWsServer : IAsyncDisposable
                 return;
             }
 
-            await using var fs = new FileStream(
-                filePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                bufferSize: 64 * 1024,
-                options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+            FileStream fs;
+            try
+            {
+                fs = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    bufferSize: 64 * 1024,
+                    options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                await SendHttpErrorAsync(stream, "404 Not Found", ct).ConfigureAwait(false);
+                return;
+            }
 
-            var responseHeader =
-                "HTTP/1.1 200 OK\r\n" +
-                $"Content-Type: {mimeType}\r\n" +
-                $"Content-Length: {fs.Length}\r\n" +
-                "Connection: close\r\n\r\n";
-            var headerBytes = Encoding.ASCII.GetBytes(responseHeader);
-            await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
-            await fs.CopyToAsync(stream, 64 * 1024, ct).ConfigureAwait(false);
-            await stream.FlushAsync(ct).ConfigureAwait(false);
-            return;
+            await using (fs)
+            {
+                var responseHeader =
+                    "HTTP/1.1 200 OK\r\n" +
+                    $"Content-Type: {mimeType}\r\n" +
+                    $"Content-Length: {fs.Length}\r\n" +
+                    "Connection: close\r\n\r\n";
+                var headerBytes = Encoding.ASCII.GetBytes(responseHeader);
+                await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+                await fs.CopyToAsync(stream, 64 * 1024, ct).ConfigureAwait(false);
+                await stream.FlushAsync(ct).ConfigureAwait(false);
+                return;
+            }
         }
 
         // PUT /media/{media_id}
