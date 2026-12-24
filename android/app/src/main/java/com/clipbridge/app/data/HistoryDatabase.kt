@@ -101,6 +101,25 @@ abstract class HistoryDatabase : RoomDatabase() {
     companion object {
         const val DEFAULT_DB_NAME = "clipbridge_history.db"
 
+        @Volatile
+        private var sharedInstance: HistoryDatabase? = null
+
+        /**
+         * Returns the process-wide shared database instance so [com.clipbridge.app.service.ClipBridgeService]
+         * and the Compose UI share a single Room [androidx.room.InvalidationTracker].
+         */
+        fun getInstance(context: Context): HistoryDatabase {
+            val existing = sharedInstance
+            if (existing != null) {
+                return existing
+            }
+            return synchronized(this) {
+                sharedInstance ?: create(context.applicationContext, DEFAULT_DB_NAME).also {
+                    sharedInstance = it
+                }
+            }
+        }
+
         fun create(context: Context, dbName: String = DEFAULT_DB_NAME): HistoryDatabase =
             Room.databaseBuilder(context.applicationContext, HistoryDatabase::class.java, dbName)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)

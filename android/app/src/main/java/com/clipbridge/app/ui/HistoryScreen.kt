@@ -1,0 +1,600 @@
+package com.clipbridge.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Laptop
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.clipbridge.app.core.ClipItem
+import com.clipbridge.app.core.ConnectionStatus
+import com.clipbridge.app.core.ContentType
+import com.clipbridge.app.core.HistoryFilter
+import kotlinx.coroutines.launch
+
+/**
+ * Primary ClipBridge history screen with compact connection/Shizuku status bar,
+ * Pause Sync toggle, live local search, All/Links/Pinned filters, swipe-to-delete,
+ * clear-unpinned confirmation, and diagnostics dialog.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HistoryScreen(
+    uiState: MainUiState,
+    onTogglePause: () -> Unit,
+    onShizukuPillClick: () -> Unit,
+    onSearchQueryChanged: (String) -> Unit,
+    onFilterSelected: (HistoryFilter) -> Unit,
+    onItemClick: (ClipItem) -> String,
+    onOpenUrl: (String) -> Unit,
+    onTogglePin: (ClipItem) -> Unit,
+    onDeleteItem: (ClipItem) -> Unit,
+    onClearUnpinned: () -> Unit,
+    onOpenOnboarding: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onReconnectNow: () -> Unit,
+    onLoadDiagnostics: () -> Unit
+) {
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showClearDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
+
+    val serviceState = uiState.serviceState
+    val statusLabel = MainUiHelpers.formatConnectionStatusLabel(serviceState)
+    val statusColor = when {
+        serviceState.isPaused || serviceState.connectionStatus == ConnectionStatus.Paused ->
+            MaterialTheme.colorScheme.outline
+        serviceState.connectionStatus == ConnectionStatus.Connected -> Color(0xFF2E7D32)
+        serviceState.connectionStatus == ConnectionStatus.TailscaleOff -> MaterialTheme.colorScheme.error
+        else -> Color(0xFFED6C02)
+    }
+
+    val shizukuActive = serviceState.shizukuActive || uiState.checklist.shizukuGranted
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = { Text("ClipBridge") },
+                actions = {
+                    TextButton(onClick = onTogglePause) {
+                        Icon(
+                            imageVector = if (serviceState.isPaused) {
+                                Icons.Default.PlayArrow
+                            } else {
+                                Icons.Default.Pause
+                            },
+                            contentDescription = if (serviceState.isPaused) "Resume sync" else "Pause sync",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (serviceState.isPaused) "Resume" else "Pause")
+                    }
+
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = true }) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "More options"
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Setup / Onboarding") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenOnboarding()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Re-pair (QR)") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenQrScanner()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Reconnect Now") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onReconnectNow()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Diagnostics Log") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onLoadDiagnostics()
+                                    showDiagnosticsDialog = true
+                                }
+                            )
+                        }
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            // Compact status header
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(statusColor)
+                        )
+                        Text(
+                            text = statusLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    // Tappable Shizuku Active / Paused pill
+                    val pillContainer = if (shizukuActive) {
+                        Color(0xFF2E7D32).copy(alpha = 0.14f)
+                    } else {
+                        Color(0xFFED6C02).copy(alpha = 0.16f)
+                    }
+                    val pillContent = if (shizukuActive) {
+                        Color(0xFF2E7D32)
+                    } else {
+                        Color(0xFFC65102)
+                    }
+                    Surface(
+                        color = pillContainer,
+                        contentColor = pillContent,
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable(onClick = onShizukuPillClick)
+                    ) {
+                        Text(
+                            text = if (shizukuActive) "Shizuku Active" else "Shizuku Paused",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+
+            // Search bar
+            OutlinedTextField(
+                value = uiState.searchQuery,
+                onValueChange = onSearchQueryChanged,
+                placeholder = { Text("Search clipboard history") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null
+                    )
+                },
+                trailingIcon = {
+                    if (uiState.searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { onSearchQueryChanged("") }) {
+                            Icon(
+                                imageVector = Icons.Default.Clear,
+                                contentDescription = "Clear search"
+                            )
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            )
+
+            // Filter chips + Clear unpinned action
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState())
+                ) {
+                    FilterChip(
+                        selected = uiState.filter == HistoryFilter.ALL,
+                        onClick = { onFilterSelected(HistoryFilter.ALL) },
+                        label = { Text("All") }
+                    )
+                    FilterChip(
+                        selected = uiState.filter == HistoryFilter.LINKS,
+                        onClick = { onFilterSelected(HistoryFilter.LINKS) },
+                        label = { Text("Links") }
+                    )
+                    FilterChip(
+                        selected = uiState.filter == HistoryFilter.PINNED,
+                        onClick = { onFilterSelected(HistoryFilter.PINNED) },
+                        label = { Text("Pinned") }
+                    )
+                }
+
+                TextButton(
+                    onClick = { showClearDialog = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteSweep,
+                        contentDescription = "Clear unpinned",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Clear", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // History list
+            if (uiState.history.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val emptyText = when {
+                        uiState.searchQuery.isNotBlank() -> "No matches for \"${uiState.searchQuery}\"."
+                        uiState.filter == HistoryFilter.LINKS -> "No saved links yet."
+                        uiState.filter == HistoryFilter.PINNED -> "No pinned items yet."
+                        else -> "Copied text from your phone or laptop will appear here."
+                    }
+                    Text(
+                        text = emptyText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(
+                        items = uiState.history,
+                        key = { it.id }
+                    ) { item ->
+                        val dismissState = rememberSwipeToDismissBoxState(
+                            confirmValueChange = { value ->
+                                if (value == SwipeToDismissBoxValue.EndToStart) {
+                                    onDeleteItem(item)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        )
+
+                        SwipeToDismissBox(
+                            state = dismissState,
+                            enableDismissFromStartToEnd = false,
+                            enableDismissFromEndToStart = true,
+                            backgroundContent = {
+                                val bgColor = if (dismissState.targetValue == SwipeToDismissBoxValue.EndToStart) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHighest
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(bgColor)
+                                        .padding(horizontal = 20.dp),
+                                    contentAlignment = Alignment.CenterEnd
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Delete",
+                                        tint = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                        ) {
+                            HistoryItemCard(
+                                item = item,
+                                isFromPhone = item.originDeviceId == uiState.phoneDeviceId,
+                                onClick = {
+                                    val message = onItemClick(item)
+                                    scope.launch {
+                                        snackbarHostState.currentSnackbarData?.dismiss()
+                                        snackbarHostState.showSnackbar(message)
+                                    }
+                                },
+                                onOpenUrl = { onOpenUrl(item.text) },
+                                onTogglePin = { onTogglePin(item) },
+                                onDelete = { onDeleteItem(item) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDialog = false },
+            title = { Text("Clear unpinned items?") },
+            text = {
+                Text("This removes all unpinned clipboard history on both your phone and Windows laptop. Pinned items will be kept.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearDialog = false
+                        onClearUnpinned()
+                    }
+                ) {
+                    Text("Clear", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showDiagnosticsDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiagnosticsDialog = false },
+            title = { Text("Diagnostics Log") },
+            text = {
+                val content = if (uiState.diagnosticLines.isEmpty()) {
+                    "No diagnostic log entries yet."
+                } else {
+                    uiState.diagnosticLines.joinToString(separator = "\n")
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                ) {
+                    Text(
+                        text = content,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace
+                        ),
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDiagnosticsDialog = false }) {
+                    Text("Close")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onLoadDiagnostics) {
+                    Text("Refresh")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun HistoryItemCard(
+    item: ClipItem,
+    isFromPhone: Boolean,
+    onClick: () -> Unit,
+    onOpenUrl: () -> Unit,
+    onTogglePin: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val canOpenUrl = item.contentType == ContentType.URL && MainUiHelpers.isSafeHttpUrl(item.text)
+    val sourceLabel = if (isFromPhone) "Phone" else "Laptop"
+    val sourceIcon = if (isFromPhone) Icons.Default.Smartphone else Icons.Default.Laptop
+    val relativeTime = remember(item.createdAtMs) {
+        MainUiHelpers.formatRelativeTime(item.createdAtMs)
+    }
+
+    ElevatedCard(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = if (item.isPinned) {
+                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            }
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = sourceIcon,
+                            contentDescription = null,
+                            modifier = Modifier.size(12.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = sourceLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Text(
+                    text = relativeTime,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = item.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (canOpenUrl) {
+                    IconButton(onClick = onOpenUrl) {
+                        Icon(
+                            imageVector = Icons.Default.OpenInBrowser,
+                            contentDescription = "Open URL",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = onTogglePin) {
+                    Icon(
+                        imageVector = if (item.isPinned) {
+                            Icons.Default.PushPin
+                        } else {
+                            Icons.Outlined.PushPin
+                        },
+                        contentDescription = if (item.isPinned) "Unpin" else "Pin",
+                        tint = if (item.isPinned) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "Delete",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}

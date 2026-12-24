@@ -95,7 +95,6 @@ class ClipBridgeService : Service() {
     }
     private val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO + coroutineExceptionHandler)
     private val isDestroying = AtomicBoolean(false)
-    private val dbCloseScheduled = AtomicBoolean(false)
     private val reconnectSignal = Channel<Unit>(Channel.CONFLATED)
 
     private lateinit var log: DiagnosticLog
@@ -181,7 +180,7 @@ class ClipBridgeService : Service() {
         super.onCreate()
         log = DiagnosticLog(File(filesDir, "clipbridge.log"))
         securePrefs = SecurePrefs(this)
-        historyDatabase = HistoryDatabase.create(this)
+        historyDatabase = HistoryDatabase.getInstance(this)
         historyRepository = HistoryRepository(historyDatabase)
         echoSuppressor = EchoSuppressor(clockMs = System::currentTimeMillis)
         notificationHelper = NotificationHelper(this)
@@ -432,20 +431,8 @@ class ClipBridgeService : Service() {
         } catch (_: Exception) {
         }
         CopyFallbackStore.setBeforeWriteHook(null)
-        // Cancel serviceScope first and close Room only after all in-flight DB coroutines exit,
-        // avoiding IllegalStateException on a closed database pool without blocking main thread.
-        val dbToClose = if (::historyDatabase.isInitialized) historyDatabase else null
+        // Shared process-wide Room singleton remains open for the UI; just cancel service coroutines.
         serviceScope.cancel()
-        if (dbToClose != null && dbCloseScheduled.compareAndSet(false, true)) {
-            serviceJob.invokeOnCompletion {
-                Thread({
-                    try {
-                        dbToClose.close()
-                    } catch (_: Exception) {
-                    }
-                }, "clipbridge-db-close").apply { isDaemon = true }.start()
-            }
-        }
         try {
             okHttpClient.dispatcher.executorService.shutdown()
             okHttpClient.connectionPool.evictAll()
