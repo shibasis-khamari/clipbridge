@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -119,6 +120,14 @@ class ClipBridgeService : Service() {
     private var networkCallbackRegistered = false
     private var lastKnownNetwork: Network? = null
     @Volatile
+    private var lastKnownWifiNetwork: Network? = null
+    @Volatile
+    private var lastVpnTransportMask: Int = 0
+    @Volatile
+    private var lastNonVpnTransportMask: Int = 0
+    @Volatile
+    private var lastTunLinkSignature: String? = null
+    @Volatile
     private var lastTailscaleIp: String? = null
 
     private val coordinatorGate = Any()
@@ -154,10 +163,28 @@ class ClipBridgeService : Service() {
             lastKnownNetwork = network
             updateTailscaleState(tailscaleNow)
 
-            if (networkChanged || tsIpChanged) {
-                log.info("Network route changed (tailscaleUp=$tailscaleNow); refreshing socket immediately")
-                closeActiveWebSocket(NORMAL_CLOSE_CODE, "Network route changed")
-                triggerReconnect()
+            val caps = try {
+                connectivityManager?.getNetworkCapabilities(network)
+            } catch (_: Exception) {
+                null
+            }
+            val transportMask = transportMaskFor(caps)
+            val isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            val transportChanged = if (isVpn) {
+                val prev = lastVpnTransportMask
+                if (transportMask != 0) lastVpnTransportMask = transportMask
+                prev != 0 && transportMask != 0 && prev != transportMask
+            } else {
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                    lastKnownWifiNetwork = network
+                }
+                val prev = lastNonVpnTransportMask
+                if (transportMask != 0) lastNonVpnTransportMask = transportMask
+                prev != 0 && transportMask != 0 && prev != transportMask
+            }
+
+            if (networkChanged || tsIpChanged || transportChanged) {
+                refreshSocketsForRouteChange("Network route changed", tailscaleNow)
             } else if (tailscaleNow || coordinator?.isAuthenticated != true) {
                 log.info("Network available (tailscaleUp=$tailscaleNow); waking reconnect loop")
                 triggerReconnect()
@@ -168,14 +195,20 @@ class ClipBridgeService : Service() {
             if (lastKnownNetwork == network) {
                 lastKnownNetwork = null
             }
+            val wifiDropped = lastKnownWifiNetwork == network
+            if (wifiDropped) {
+                lastKnownWifiNetwork = null
+            }
             val currentTsIp = TailscaleDetector.getLocalTailscaleIpv4()
             val tailscaleNow = currentTsIp != null
             lastTailscaleIp = currentTsIp
             updateTailscaleState(tailscaleNow)
             if (!tailscaleNow) {
-                log.info("Tailscale interface lost; closing active socket immediately")
-                closeActiveWebSocket(NORMAL_CLOSE_CODE, "Tailscale interface lost")
-                triggerReconnect()
+                lastVpnTransportMask = 0
+                lastTunLinkSignature = null
+                refreshSocketsForRouteChange("Tailscale interface lost", tailscaleNow = false)
+            } else if (wifiDropped) {
+                refreshSocketsForRouteChange("Wi-Fi dropped while roaming", tailscaleNow = true)
             } else if (coordinator?.isAuthenticated != true) {
                 log.info("Network lost (tailscaleUp=true); waking reconnect loop")
                 triggerReconnect()
@@ -189,17 +222,52 @@ class ClipBridgeService : Service() {
             val previousTsIp = lastTailscaleIp
             lastTailscaleIp = currentTsIp
             updateTailscaleState(tailscaleNow)
+
+            val isVpn = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            val currentMask = transportMaskFor(networkCapabilities)
+            var vpnTransportChanged = false
+            if (isVpn) {
+                val prev = lastVpnTransportMask
+                if (currentMask != 0) {
+                    lastVpnTransportMask = currentMask
+                }
+                vpnTransportChanged = prev != 0 && currentMask != 0 && prev != currentMask
+            } else if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                lastKnownWifiNetwork = network
+            }
+
             if (!tailscaleNow && wasTailscaleUp) {
-                log.info("Tailscale interface dropped; closing active socket immediately")
-                closeActiveWebSocket(NORMAL_CLOSE_CODE, "Tailscale interface dropped")
-                triggerReconnect()
+                lastVpnTransportMask = 0
+                lastTunLinkSignature = null
+                refreshSocketsForRouteChange("Tailscale interface dropped", tailscaleNow = false)
             } else if (previousTsIp != null && currentTsIp != null && previousTsIp != currentTsIp) {
-                log.info("Tailscale IP changed; refreshing socket immediately")
-                closeActiveWebSocket(NORMAL_CLOSE_CODE, "Tailscale IP changed")
-                triggerReconnect()
+                refreshSocketsForRouteChange("Tailscale IP changed", tailscaleNow)
+            } else if (vpnTransportChanged) {
+                refreshSocketsForRouteChange("Tailscale underlying transport changed", tailscaleNow)
             } else if (tailscaleNow != wasTailscaleUp || coordinator?.isAuthenticated != true) {
                 log.info("Network capabilities changed (tailscaleUp=$tailscaleNow); waking reconnect loop")
                 triggerReconnect()
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val iface = linkProperties.interfaceName ?: return
+            if (!iface.startsWith("tun")) {
+                return
+            }
+            val currentTsIp = TailscaleDetector.getLocalTailscaleIpv4()
+            val tailscaleNow = currentTsIp != null
+            val signature = linkProperties.linkAddresses
+                .map { it.toString() }
+                .sorted()
+                .joinToString(",") + "|" + linkProperties.routes
+                .map { it.destination.toString() }
+                .sorted()
+                .joinToString(",")
+            val previousSig = lastTunLinkSignature
+            lastTunLinkSignature = signature
+            if (previousSig != null && previousSig != signature) {
+                refreshSocketsForRouteChange("Tailscale link routes changed", tailscaleNow)
             }
         }
     }
@@ -228,10 +296,17 @@ class ClipBridgeService : Service() {
             context = this,
             log = log,
             onNotice = { code, message ->
-                if (code == ClipboardUserService.NOTICE_TOO_LARGE) {
-                    notificationHelper.showSkippedTooLargeNotification(
-                        message.ifBlank { AndroidSyncCoordinator.NOTICE_TOO_LARGE_TEXT }
-                    )
+                when (code) {
+                    ClipboardUserService.NOTICE_TOO_LARGE -> {
+                        notificationHelper.showSkippedTooLargeNotification(
+                            message.ifBlank { AndroidSyncCoordinator.NOTICE_TOO_LARGE_TEXT }
+                        )
+                    }
+
+                    ClipboardUserService.NOTICE_IMAGE_READ_FAILED -> {
+                        com.clipbridge.app.clipboard.PendingClipboardImageBridge.hasPendingBlockedCopy = true
+                        notificationHelper.showSendCopiedImageNotification()
+                    }
                 }
             }
         )
@@ -395,7 +470,10 @@ class ClipBridgeService : Service() {
                 val hash = intent.getStringExtra(ClipBridgeIntentActions.EXTRA_MEDIA_HASH).orEmpty()
                 val width = intent.getIntExtra(ClipBridgeIntentActions.EXTRA_IMAGE_WIDTH, 0)
                 val height = intent.getIntExtra(ClipBridgeIntentActions.EXTRA_IMAGE_HEIGHT, 0)
+                val forcePush = intent.getBooleanExtra(ClipBridgeIntentActions.EXTRA_FORCE_PUSH, true)
                 if (!mediaId.isNullOrBlank()) {
+                    com.clipbridge.app.clipboard.PendingClipboardImageBridge.hasPendingBlockedCopy = false
+                    notificationHelper.cancelSendCopiedImageNotification()
                     serviceScope.launch {
                         val file = mediaStore.getFile(mediaId) ?: return@launch
                         val resolvedHash = hash.ifBlank {
@@ -409,7 +487,7 @@ class ClipBridgeService : Service() {
                             width = width,
                             height = height,
                             sha256Hex = resolvedHash,
-                            forcePushFromHistory = true
+                            forcePushFromHistory = forcePush
                         )
                     }
                 }
@@ -1038,12 +1116,26 @@ class ClipBridgeService : Service() {
         reconnectSignal.trySend(Unit)
     }
 
-    private fun closeActiveWebSocket(code: Int, reason: String) {
+    private fun refreshSocketsForRouteChange(reason: String, tailscaleNow: Boolean) {
+        log.info("$reason (tailscaleUp=$tailscaleNow); refreshing sockets immediately")
+        try {
+            okHttpClient.connectionPool.evictAll()
+        } catch (_: Exception) {
+        }
+        closeActiveWebSocket(NORMAL_CLOSE_CODE, reason, cancelTransport = true)
+        triggerReconnect()
+    }
+
+    private fun closeActiveWebSocket(code: Int, reason: String, cancelTransport: Boolean = false) {
         val socket = activeWebSocket
         activeInboundChannel?.close()
         if (socket != null) {
             try {
-                socket.close(code, reason)
+                if (cancelTransport) {
+                    socket.cancel()
+                } else {
+                    socket.close(code, reason)
+                }
             } catch (_: Exception) {
             }
         }
@@ -1097,6 +1189,10 @@ class ClipBridgeService : Service() {
         val mediaId = java.util.UUID.randomUUID().toString()
         try {
             mediaStore.save(mediaId, prepared.mimeType, prepared.bytes, prepared.sha256Hex)
+            if (sourceLabel == "copied image") {
+                com.clipbridge.app.clipboard.PendingClipboardImageBridge.hasPendingBlockedCopy = false
+                notificationHelper.cancelSendCopiedImageNotification()
+            }
             activeCoordinator.handleLocalImage(
                 mediaId = mediaId,
                 mimeType = prepared.mimeType,
@@ -1158,6 +1254,27 @@ class ClipBridgeService : Service() {
          */
         fun isAllowedDialHost(host: String): Boolean =
             TailscaleDetector.isTailscaleIpv4Literal(host)
+
+        internal const val TRANSPORT_MASK_WIFI = 1 shl 0
+        internal const val TRANSPORT_MASK_CELLULAR = 1 shl 1
+        internal const val TRANSPORT_MASK_ETHERNET = 1 shl 2
+
+        internal fun transportMaskFor(capabilities: NetworkCapabilities?): Int {
+            if (capabilities == null) {
+                return 0
+            }
+            var mask = 0
+            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                mask = mask or TRANSPORT_MASK_WIFI
+            }
+            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                mask = mask or TRANSPORT_MASK_CELLULAR
+            }
+            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                mask = mask or TRANSPORT_MASK_ETHERNET
+            }
+            return mask
+        }
 
         private const val NORMAL_CLOSE_CODE = 1000
         private const val CONNECT_TIMEOUT_SECONDS = 10L

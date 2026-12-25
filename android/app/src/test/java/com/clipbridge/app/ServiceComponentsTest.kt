@@ -4,9 +4,17 @@ import android.Manifest
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.net.NetworkCapabilities
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.clipbridge.app.clipboard.ClipboardImageForwarder
+import com.clipbridge.app.clipboard.ClipBridgeIntentActions
+import com.clipbridge.app.clipboard.ShareCaptureActivity
 import com.clipbridge.app.core.ConnectionStatus
 import com.clipbridge.app.core.TextClassifier
 import com.clipbridge.app.service.AndroidSyncCoordinator
@@ -27,6 +35,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkCapabilities
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -229,5 +238,51 @@ class ServiceComponentsTest {
         shadowApp.grantPermissions(Manifest.permission.READ_MEDIA_IMAGES)
         assertTrue(ScreenshotWatcher.hasPermission(app))
         assertFalse(ScreenshotWatcher.hasPartialAccessOnly(app))
+    }
+
+    @Test
+    fun sendCopiedImageNotificationPostsAndCancelsAndForwarderFiltersOwnEchoUri() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val helper = NotificationHelper(app)
+        helper.createChannels()
+        val nm = app.getSystemService(NotificationManager::class.java)
+
+        helper.showSendCopiedImageNotification()
+        val posted = shadowOf(nm).getNotification(NotificationHelper.NOTIFICATION_ID_IMAGE_FALLBACK)
+        assertNotNull(posted)
+        assertEquals("Send copied image to laptop", posted.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+        val launchIntent = shadowOf(posted.contentIntent).savedIntent
+        assertEquals(ShareCaptureActivity::class.java.name, launchIntent.component?.className)
+        assertTrue(launchIntent.getBooleanExtra(ClipBridgeIntentActions.EXTRA_CAPTURE_CLIPBOARD, false))
+
+        helper.cancelSendCopiedImageNotification()
+        assertNull(shadowOf(nm).getNotification(NotificationHelper.NOTIFICATION_ID_IMAGE_FALLBACK))
+
+        val clipboard = app.getSystemService(ClipboardManager::class.java)
+        val echoUri = Uri.parse("content://${app.packageName}.fileprovider/media/123.png")
+        clipboard.setPrimaryClip(ClipData(ClipDescription("ClipBridge", arrayOf("image/png")), ClipData.Item(echoUri)))
+        assertNull(ClipboardImageForwarder.readForegroundClipboardImageUri(app))
+
+        val photoUri = Uri.parse("content://com.android.chrome.FileProvider/images/pic.jpg")
+        clipboard.setPrimaryClip(ClipData(ClipDescription("Copied image", arrayOf("image/jpeg")), ClipData.Item(photoUri)))
+        assertEquals(photoUri, ClipboardImageForwarder.readForegroundClipboardImageUri(app))
+    }
+
+    @Test
+    fun transportMaskDetectsWifiVsCellularUnderlyingVpnChanges() {
+        val wifiVpn = ShadowNetworkCapabilities.newInstance()
+        shadowOf(wifiVpn).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        shadowOf(wifiVpn).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+
+        val cellVpn = ShadowNetworkCapabilities.newInstance()
+        shadowOf(cellVpn).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        shadowOf(cellVpn).addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+
+        val wifiMask = ClipBridgeService.transportMaskFor(wifiVpn)
+        val cellMask = ClipBridgeService.transportMaskFor(cellVpn)
+        assertEquals(ClipBridgeService.TRANSPORT_MASK_WIFI, wifiMask)
+        assertEquals(ClipBridgeService.TRANSPORT_MASK_CELLULAR, cellMask)
+        assertTrue(wifiMask != cellMask)
+        assertEquals(0, ClipBridgeService.transportMaskFor(null))
     }
 }

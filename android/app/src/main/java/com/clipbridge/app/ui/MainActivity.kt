@@ -25,9 +25,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import com.clipbridge.app.clipboard.ClipboardImageForwarder
+import com.clipbridge.app.clipboard.PendingClipboardImageBridge
 import com.clipbridge.app.clipboard.ShizukuClipboardEngine
 import com.clipbridge.app.service.NotificationHelper
 import com.clipbridge.app.service.ScreenshotWatcher
+import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 
 /**
@@ -291,6 +295,28 @@ class MainActivity : ComponentActivity() {
                     ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
             } catch (_: Exception) {
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || !PendingClipboardImageBridge.hasPendingBlockedCopy) {
+            return
+        }
+        val imageUri = ClipboardImageForwarder.readForegroundClipboardImageUri(this) ?: return
+        PendingClipboardImageBridge.hasPendingBlockedCopy = false
+        NotificationHelper(applicationContext).cancelSendCopiedImageNotification()
+        lifecycleScope.launch {
+            try {
+                val serviceIntent = ClipboardImageForwarder.stageAndBuildIntent(
+                    context = applicationContext,
+                    uri = imageUri,
+                    forcePushFromHistory = false
+                ) ?: return@launch
+                ClipboardImageForwarder.startServiceSafely(applicationContext, serviceIntent)
+            } catch (_: Exception) {
+                // Leave history intact; user can retry via Share -> ClipBridge.
             }
         }
     }

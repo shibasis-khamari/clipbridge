@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
+import com.clipbridge.app.clipboard.ClipBridgeIntentActions
+import com.clipbridge.app.clipboard.ShareCaptureActivity
 import com.clipbridge.app.core.ConnectionStatus
 
 /**
@@ -121,6 +123,43 @@ class NotificationHelper(private val context: Context) {
     }
 
     /**
+     * Posts a one-tap notification when OS provider restrictions prevent reading a copied
+     * image URI from background Shizuku `UserService` (e.g., Motorola's unexported FileProvider bug).
+     */
+    fun showSendCopiedImageNotification() {
+        val sendIntent = Intent(appContext, ShareCaptureActivity::class.java)
+            .putExtra(ClipBridgeIntentActions.EXTRA_CAPTURE_CLIPBOARD, true)
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            )
+        val sendPendingIntent = PendingIntent.getActivity(
+            appContext,
+            REQUEST_CODE_IMAGE_FALLBACK,
+            sendIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_ALERTS)
+            .setSmallIcon(com.clipbridge.app.R.drawable.ic_stat_clipbridge)
+            .setContentTitle("Send copied image to laptop")
+            .setContentText("Tap to send copied image over ClipBridge")
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setAutoCancel(true)
+            .setContentIntent(sendPendingIntent)
+            .addAction(0, "Send", sendPendingIntent)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+
+        notifySafely(NOTIFICATION_ID_IMAGE_FALLBACK, notification)
+    }
+
+    fun cancelSendCopiedImageNotification() {
+        notificationManager?.cancel(NOTIFICATION_ID_IMAGE_FALLBACK)
+    }
+
+    /**
      * Posts a subtle alert when a copied item exceeds the 512 KiB UTF-8 sync limit.
      */
     fun showSkippedTooLargeNotification(message: String = AndroidSyncCoordinator.NOTICE_TOO_LARGE_TEXT) {
@@ -175,10 +214,12 @@ class NotificationHelper(private val context: Context) {
         const val NOTIFICATION_ID_STATUS = 1001
         const val NOTIFICATION_ID_COPY_FALLBACK = 1002
         const val NOTIFICATION_ID_TOO_LARGE = 1003
+        const val NOTIFICATION_ID_IMAGE_FALLBACK = 1004
 
         private const val REQUEST_CODE_CONTENT_TAP = 47_701
         private const val REQUEST_CODE_PAUSE_TOGGLE = 47_702
         private const val REQUEST_CODE_COPY_FALLBACK = 47_703
+        private const val REQUEST_CODE_IMAGE_FALLBACK = 47_704
 
         /**
          * Formats the exact persistent notification title and secondary text for a [ServiceUiState].

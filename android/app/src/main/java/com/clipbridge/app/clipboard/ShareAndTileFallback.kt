@@ -15,14 +15,14 @@ import com.clipbridge.app.core.ClassifyResultKind
 import com.clipbridge.app.core.TextClassifier
 import com.clipbridge.app.data.LocalMediaStore
 import com.clipbridge.app.service.ImageUtils
+import com.clipbridge.app.service.NotificationHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
- * Shared explicit-intent contract decoupling fallback UI components from `ClipBridgeService`
- * (wired in Task 8's `AndroidManifest.xml` and service class).
+ * Shared explicit-intent contract decoupling fallback UI components from `ClipBridgeService`.
  */
 object ClipBridgeIntentActions {
     const val ACTION_SEND_MANUAL = "com.clipbridge.app.action.SEND_MANUAL"
@@ -33,6 +33,7 @@ object ClipBridgeIntentActions {
     const val EXTRA_MEDIA_HASH = "com.clipbridge.app.extra.MEDIA_HASH"
     const val EXTRA_IMAGE_WIDTH = "com.clipbridge.app.extra.IMAGE_WIDTH"
     const val EXTRA_IMAGE_HEIGHT = "com.clipbridge.app.extra.IMAGE_HEIGHT"
+    const val EXTRA_FORCE_PUSH = "com.clipbridge.app.extra.FORCE_PUSH"
     const val EXTRA_CAPTURE_CLIPBOARD = "com.clipbridge.app.extra.CAPTURE_CLIPBOARD"
     const val TARGET_SERVICE_CLASS = "com.clipbridge.app.service.ClipBridgeService"
 
@@ -48,7 +49,8 @@ object ClipBridgeIntentActions {
         mimeType: String,
         sha256Hex: String,
         width: Int,
-        height: Int
+        height: Int,
+        forcePushFromHistory: Boolean = true
     ): Intent =
         Intent()
             .setClassName(context, TARGET_SERVICE_CLASS)
@@ -58,15 +60,81 @@ object ClipBridgeIntentActions {
             .putExtra(EXTRA_MEDIA_HASH, sha256Hex)
             .putExtra(EXTRA_IMAGE_WIDTH, width)
             .putExtra(EXTRA_IMAGE_HEIGHT, height)
+            .putExtra(EXTRA_FORCE_PUSH, forcePushFromHistory)
+}
+
+/**
+ * Tracks when background clipboard image capture hit an OS restriction (such as Motorola's
+ * ContentProviderHelper NPE on unexported FileProviders) so either the notification tap or
+ * bringing MainActivity into focus immediately reads & syncs the copied image.
+ */
+object PendingClipboardImageBridge {
+    @Volatile
+    var hasPendingBlockedCopy: Boolean = false
+}
+
+/**
+ * Shared helper for staging a foreground-readable image URI and forwarding it to `ClipBridgeService`.
+ */
+object ClipboardImageForwarder {
+    fun readForegroundClipboardImageUri(context: Context): Uri? {
+        val manager = context.getSystemService(ClipboardManager::class.java) ?: return null
+        val clip = try {
+            manager.primaryClip
+        } catch (_: SecurityException) {
+            return null
+        } ?: return null
+        val candidate = ClipboardUserService.extractImageUri(clip, context) ?: return null
+        val uri = candidate.first
+        if (ClipboardUserService.isOwnFileProviderUri(uri, context)) {
+            return null
+        }
+        return uri
+    }
+
+    suspend fun stageAndBuildIntent(
+        context: Context,
+        uri: Uri,
+        forcePushFromHistory: Boolean
+    ): Intent? = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val prepared = ImageUtils.prepareFromUri(appContext.contentResolver, uri)
+            ?: return@withContext null
+        val mediaId = UUID.randomUUID().toString()
+        val mediaStore = LocalMediaStore.getInstance(appContext)
+        mediaStore.save(mediaId, prepared.mimeType, prepared.bytes, prepared.sha256Hex)
+        ClipBridgeIntentActions.buildSendImageIntent(
+            context = appContext,
+            mediaId = mediaId,
+            mimeType = prepared.mimeType,
+            sha256Hex = prepared.sha256Hex,
+            width = prepared.width,
+            height = prepared.height,
+            forcePushFromHistory = forcePushFromHistory
+        )
+    }
+
+    fun startServiceSafely(context: Context, serviceIntent: Intent): Boolean =
+        try {
+            context.startForegroundService(serviceIntent)
+            true
+        } catch (_: Exception) {
+            try {
+                context.startService(serviceIntent)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
 }
 
 /**
  * Translucent foreground fallback activity handling:
- * - Android Share Sheet (`Intent.ACTION_SEND`, `text/plain`)
- * - Quick Settings tile launch (`EXTRA_CAPTURE_CLIPBOARD = true`)
+ * - Android Share Sheet (`Intent.ACTION_SEND` for plain text or image payloads)
+ * - Quick Settings tile launch & "Send copied image" notification (`EXTRA_CAPTURE_CLIPBOARD = true`)
  *
- * Waits for `onWindowFocusChanged(true)` so foreground clipboard reads succeed on Android 14–16,
- * forwards the captured text to `ClipBridgeService`, shows a brief Toast, and finishes immediately.
+ * Waits for `onWindowFocusChanged(true)` so foreground clipboard reads & `FileProvider` URI grants
+ * succeed on Android 14–16, forwards captured content to `ClipBridgeService`, and finishes.
  */
 class ShareCaptureActivity : ComponentActivity() {
     private var handled = false
@@ -82,11 +150,20 @@ class ShareCaptureActivity : ComponentActivity() {
 
     private fun captureAndForward() {
         val incomingIntent = intent
-        if (incomingIntent?.action == Intent.ACTION_SEND &&
-            incomingIntent.type?.startsWith("image/", ignoreCase = true) == true
-        ) {
-            captureAndForwardImage(incomingIntent)
-            return
+        if (incomingIntent?.action == Intent.ACTION_SEND) {
+            val sharedImageUri = extractSharedImageUri(incomingIntent)
+            if (sharedImageUri != null) {
+                forwardImageUri(sharedImageUri, forcePushFromHistory = true)
+                return
+            }
+        } else {
+            val clipboardImageUri = ClipboardImageForwarder.readForegroundClipboardImageUri(this)
+            if (clipboardImageUri != null) {
+                PendingClipboardImageBridge.hasPendingBlockedCopy = false
+                NotificationHelper(applicationContext).cancelSendCopiedImageNotification()
+                forwardImageUri(clipboardImageUri, forcePushFromHistory = false)
+                return
+            }
         }
 
         try {
@@ -97,13 +174,13 @@ class ShareCaptureActivity : ComponentActivity() {
             }
 
             if (rawText.isNullOrEmpty()) {
-                showToast("No text to send")
+                showToast("Nothing to send")
                 return
             }
 
             val classified = TextClassifier.classify(rawText)
             when (classified.kind) {
-                ClassifyResultKind.IGNORE -> showToast("No text to send")
+                ClassifyResultKind.IGNORE -> showToast("Nothing to send")
                 ClassifyResultKind.TOO_LARGE -> showToast("Text is too large to send")
                 ClassifyResultKind.ACCEPT -> {
                     if (dispatchToService(classified.normalizedText)) {
@@ -118,40 +195,37 @@ class ShareCaptureActivity : ComponentActivity() {
         }
     }
 
-    private fun captureAndForwardImage(source: Intent) {
-        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun extractSharedImageUri(source: Intent): Uri? {
+        val uri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             source.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         } else {
             @Suppress("DEPRECATION")
             source.getParcelableExtra(Intent.EXTRA_STREAM)
-        } ?: source.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        } ?: source.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri ?: return null
 
-        if (uri == null) {
-            showToast("No image to send")
-            finish()
-            return
+        val declaredType = source.type?.trim()?.lowercase()
+        if (declaredType != null && declaredType.startsWith("image/")) {
+            return uri
         }
+        val resolvedType = try {
+            contentResolver.getType(uri)
+        } catch (_: Exception) {
+            null
+        }
+        return if (resolvedType?.startsWith("image/", ignoreCase = true) == true) uri else null
+    }
 
+    private fun forwardImageUri(uri: Uri, forcePushFromHistory: Boolean) {
         lifecycleScope.launch {
             try {
-                val serviceIntent = withContext(Dispatchers.IO) {
-                    val prepared = ImageUtils.prepareFromUri(contentResolver, uri)
-                        ?: return@withContext null
-                    val mediaId = UUID.randomUUID().toString()
-                    val mediaStore = LocalMediaStore.getInstance(applicationContext)
-                    mediaStore.save(mediaId, prepared.mimeType, prepared.bytes, prepared.sha256Hex)
-                    ClipBridgeIntentActions.buildSendImageIntent(
-                        context = applicationContext,
-                        mediaId = mediaId,
-                        mimeType = prepared.mimeType,
-                        sha256Hex = prepared.sha256Hex,
-                        width = prepared.width,
-                        height = prepared.height
-                    )
-                }
+                val serviceIntent = ClipboardImageForwarder.stageAndBuildIntent(
+                    context = applicationContext,
+                    uri = uri,
+                    forcePushFromHistory = forcePushFromHistory
+                )
                 if (serviceIntent == null) {
                     showToast("Image is unsupported or too large")
-                } else if (startServiceSafely(serviceIntent)) {
+                } else if (ClipboardImageForwarder.startServiceSafely(applicationContext, serviceIntent)) {
                     showToast("Sending image to laptop")
                 } else {
                     showToast("Could not send image")
@@ -181,21 +255,8 @@ class ShareCaptureActivity : ComponentActivity() {
 
     private fun dispatchToService(text: String): Boolean {
         val serviceIntent = ClipBridgeIntentActions.buildSendManualIntent(this, text)
-        return startServiceSafely(serviceIntent)
+        return ClipboardImageForwarder.startServiceSafely(applicationContext, serviceIntent)
     }
-
-    private fun startServiceSafely(serviceIntent: Intent): Boolean =
-        try {
-            startForegroundService(serviceIntent)
-            true
-        } catch (_: Exception) {
-            try {
-                startService(serviceIntent)
-                true
-            } catch (_: Exception) {
-                false
-            }
-        }
 
     private fun showToast(message: String) {
         Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
@@ -204,7 +265,7 @@ class ShareCaptureActivity : ComponentActivity() {
 
 /**
  * Quick Settings Tile launching [ShareCaptureActivity] so users can send the current phone
- * clipboard to the laptop in one tap even when Shizuku is temporarily stopped.
+ * clipboard (text or image) to the laptop in one tap even when background capture is blocked.
  */
 class SendClipboardTileService : TileService() {
     override fun onStartListening() {
